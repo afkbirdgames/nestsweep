@@ -60,9 +60,9 @@ jobs:
         shell: pwsh
         run: |
           $tag = if ("${{ github.ref_type }}" -eq "tag") { "${{ github.ref_name }}" } else { "" }
-          $args = @("tools/check_release.py", "--exe", "dist/Nestsweep.exe", "--since", $env:BUILD_START)
-          if ($tag) { $args += @("--tag", $tag) }
-          python @args
+          $gate = @("tools/check_release.py", "--exe", "dist/Nestsweep.exe", "--since", $env:BUILD_START)
+          if ($tag) { $gate += @("--tag", $tag) }
+          python @gate
           if ($LASTEXITCODE -ne 0) {
             # Branch and PR builds may lack the release key; only tags must pass every check.
             if ($tag) { exit 1 } else { Write-Output "::warning::release gate would fail (fine for a non-release build)" }
