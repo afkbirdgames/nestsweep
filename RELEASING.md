@@ -7,9 +7,11 @@ can't change a published release.
 
 1. **Signing key** (on your PC, never in the repo or CI):
    ```powershell
-   py -3.11 -m pip install cryptography==51.0.0
+   py -3.11 -m pip install cryptography==51.0.0 pefile==2023.2.7
    py -3.11 tools/release_sign.py keygen
    ```
+   Install the GitHub CLI (`winget install GitHub.cli`, then `gh auth login`): signing checks
+   GitHub's build attestation with it.
    Paste the printed `PUBLIC_KEYS` line into `nestsweep/updater.py` and commit it (it's the public
    half). Back up `%USERPROFILE%\.nestsweep-release-key` offline (a USB stick kept somewhere safe)
    and remember the passphrase. Losing the key means installed copies can't verify updates until
@@ -31,13 +33,13 @@ can't change a published release.
    git tag v1.0.5
    git push origin v1.0.5
    ```
-   CI builds, tests, records a build attestation and creates a **draft** release with
-   `Nestsweep.exe` and `Nestsweep.exe.sha256`. The run summary shows the exe's SHA-256.
-4. Download `Nestsweep.exe` from the draft and check it's the CI build:
-   ```powershell
-   gh attestation verify Nestsweep.exe -R afkbirdgames/nestsweep
-   ```
-5. Write the notes to a file, then sign:
+   CI builds, tests, records a build attestation and creates a **new draft** release with
+   `Nestsweep.exe` and `Nestsweep.exe.sha256`. The run summary shows the exe's SHA-256. If a
+   release for that tag already exists, CI uploads nothing and fails.
+4. Download `Nestsweep.exe` from the draft.
+5. Write the notes to a file, then sign. The tool refuses unless the exe's SHA-256 matches the
+   run summary, its embedded version matches, and GitHub's attestation shows it was built by this
+   repository's `build.yml` for that tag; all of that is checked before your key is opened:
    ```powershell
    py -3.11 tools/release_sign.py sign --exe Nestsweep.exe --version 1.0.5 --notes-file notes.txt --expect-sha256 <SHA-256 from the run summary>
    ```
@@ -53,7 +55,7 @@ can't change a published release.
 
 ## If something goes wrong
 
-- **Bad build in the draft:** fix, bump the version, tag again. Don't reuse a tag.
+- **Bad build in the draft:** delete the draft and the tag, fix, bump the version, tag again.
 - **Bad published release:** publish a newer fixed version with `--min-safe` set to it.
   Installed copies refuse anything older than what they've already seen, so you can't roll back
   by re-publishing an old version.

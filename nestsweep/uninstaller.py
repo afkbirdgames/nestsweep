@@ -143,20 +143,83 @@ def run_uninstaller(sw: Software, quiet: bool = False, progress=None) -> dict:
     # Uninstall strings are command lines written by the vendor's installer, so they go through
     # cmd.exe as Windows itself runs them, but via the System32 copy with AutoRun disabled (/d).
     before = _helpers()
-    proc = subprocess.Popen(f'"{common.sys32("cmd")}" /d /s /c "{cmd}"')
+    # Started suspended and put in a job before it runs, so every process it starts is followed,
+    # whatever it's called (then resumed; if it can't be resumed it is stopped, never left frozen).
+    proc = subprocess.Popen(f'"{common.sys32("cmd")}" /d /s /c "{cmd}"', creationflags=0x00000004)   # CREATE_SUSPENDED
+    try:
+        job = _Job.track(proc)
+    finally:
+        _resume(proc)
     if progress:
         progress("waiting_for_installer")
     proc.wait()
     # Many uninstallers re-launch themselves from %TEMP% and exit immediately (Au_.exe, Un_A.exe ...).
     deadline = time.time() + 600
-    while time.time() < deadline and (_helpers() - before):
+    while time.time() < deadline and (_helpers() - before or (job and job.active())):
         time.sleep(1)
-    return {"code": proc.returncode, "helpers_running": bool(_helpers() - before)}
+    still = bool(_helpers() - before) or bool(job and job.active())
+    if job is None:
+        # Couldn't follow its child processes: only a known helper name would show one is left,
+        # so give a detached helper a little longer and stay cautious about leftovers.
+        time.sleep(5)
+    return {"code": proc.returncode, "helpers_running": still, "tracked": job is not None}
+
+
+def _resume(proc) -> None:
+    import ctypes
+    try:
+        ntdll = ctypes.WinDLL("ntdll")
+        ntdll.NtResumeProcess.argtypes = [ctypes.c_void_p]
+        if ntdll.NtResumeProcess(ctypes.c_void_p(int(proc._handle))) == 0:
+            return
+    except (OSError, AttributeError, ValueError):
+        pass
+    proc.kill()
+    raise OSError("the uninstaller couldn't be started")
+
+
+class _Job:
+    """A Windows job object the uninstaller is put in, so its child processes can be waited for
+    whatever they're named. It never kills anything (no kill-on-close)."""
+    def __init__(self, handle):
+        self.h = handle
+
+    @classmethod
+    def track(cls, proc):
+        try:
+            import ctypes
+            from ctypes import wintypes
+            k = ctypes.WinDLL("kernel32", use_last_error=True)
+            k.CreateJobObjectW.restype = wintypes.HANDLE
+            k.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+            k.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+            h = k.CreateJobObjectW(None, None)
+            if not h or not k.AssignProcessToJobObject(h, wintypes.HANDLE(int(proc._handle))):
+                return None
+            return cls(h)
+        except (OSError, AttributeError, ValueError):
+            return None
+
+    def active(self) -> bool:
+        import ctypes
+        from ctypes import wintypes
+
+        class INFO(ctypes.Structure):
+            _fields_ = [("tu", ctypes.c_longlong), ("tk", ctypes.c_longlong), ("pu", ctypes.c_longlong),
+                        ("pk", ctypes.c_longlong), ("faults", wintypes.DWORD), ("total", wintypes.DWORD),
+                        ("active", wintypes.DWORD), ("terminated", wintypes.DWORD)]
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        k.QueryInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD,
+                                                ctypes.c_void_p]
+        info = INFO()
+        if not k.QueryInformationJobObject(self.h, 1, ctypes.byref(info), ctypes.sizeof(info), None):
+            return True          # can't tell: assume something is still running
+        return info.active > 0
 
 
 def outcome(sw: Software, result: dict) -> str | None:
     """Why leftovers must NOT be offered yet, or None when the program is verifiably gone."""
-    if result.get("helpers_running"):
+    if result.get("helpers_running") or result.get("helpers_unknown"):
         return f"{sw.name}'s uninstaller is still running, so leftovers weren't checked. Scan again when it's done."
     code = result.get("code")
     if code in RESTART_CODES:
@@ -175,6 +238,10 @@ def _helpers() -> set[tuple[str, str]]:
     """Running uninstaller helper processes as (name, pid), so only ones started by this
     uninstall are waited for."""
     cp = common.run(["tasklist", "/fo", "csv", "/nh"])
+    if cp.returncode != 0:
+        # Can't list processes: report a placeholder "helper", so the caller waits and then
+        # treats the uninstall as possibly still running instead of finished.
+        return {("tasklist-unavailable", "?")}
     out = set()
     for line in cp.stdout.splitlines():
         parts = [x.strip('"') for x in line.split('","')]
@@ -305,12 +372,14 @@ def find_leftovers(sw: Software, others: list[Software] = ()) -> list[Leftover]:
                 out.append(Leftover("service", svc, {"suggested": False, "loc": loc, "image": img}))
         try:
             for t in common.powershell_json(
-                    "Get-ScheduledTask | ForEach-Object { $e=($_.Actions|Select-Object -First 1).Execute;"
-                    " [pscustomobject]@{Path=$_.TaskPath;Name=$_.TaskName;Exec=[string]$e} }"):
+                    "Get-ScheduledTask | ForEach-Object { $a=($_.Actions|Select-Object -First 1);"
+                    " [pscustomobject]@{Path=$_.TaskPath;Name=$_.TaskName;Exec=[string]$a.Execute;"
+                    " Act=([string]$a.Execute + '|' + [string]$a.Arguments + '|' + [string]$a.WorkingDirectory)} }"):
                 if (t["Exec"] and not safety.is_system_task(t["Path"])
                         and safety.is_under(os.path.expandvars(t["Exec"].strip('"')), loc)):
                     out.append(Leftover("task", t["Path"] + t["Name"], {"path": t["Path"], "name": t["Name"],
-                                                                        "exec": t["Exec"], "loc": loc, "suggested": False}))
+                                                                        "exec": t["Exec"], "action": t.get("Act", ""),
+                                                                        "loc": loc, "suggested": False}))
         except Exception:
             pass
     # 4. Start Menu shortcuts named after the product
@@ -321,7 +390,12 @@ def find_leftovers(sw: Software, others: list[Software] = ()) -> list[Leftover]:
         for root, _, files in safety.walk(menu):
             for f in files:
                 if f.lower().endswith(".lnk") and _matches(f[:-4], tokens["name"]) and not _matches(f[:-4], other_names):
-                    out.append(Leftover("shortcut", os.path.join(root, f), {"suggested": False, "program": sw.name}))
+                    lnk = os.path.join(root, f)
+                    try:
+                        ident = list(safety.file_identity(lnk))
+                    except OSError:
+                        continue
+                    out.append(Leftover("shortcut", lnk, {"suggested": False, "program": sw.name, "ident": ident}))
     return out
 
 
@@ -387,14 +461,15 @@ def remove_leftovers(leftovers: list[Leftover], progress=None) -> dict:
                 # Still the task that was reviewed: same first program as when it was found.
                 common.powershell("$t = @(Get-ScheduledTask | Where-Object { $_.TaskPath -eq $env:NS_PATH -and"
                                   " $_.TaskName -eq $env:NS_NAME }); if ($t.Count -ne 1) { throw 'task not found' };"
-                                  " $e = [string]($t[0].Actions | Select-Object -First 1).Execute;"
-                                  " if ($e -ne $env:NS_EXEC) { throw 'the task changed since it was reviewed' };"
+                                  " $a = ($t[0].Actions | Select-Object -First 1);"
+                                  " $e = [string]$a.Execute + '|' + [string]$a.Arguments + '|' + [string]$a.WorkingDirectory;"
+                                  " if (-not $env:NS_ACTION -or $e -ne $env:NS_ACTION) { throw 'the task changed since it was reviewed' };"
                                   " $x = Export-ScheduledTask -InputObject $t[0];"
                                   " if (-not $x) { throw 'could not export the task' };"
                                   " [IO.File]::WriteAllText($env:NS_DEST, $x, [Text.Encoding]::Unicode);"
                                   " $t[0] | Unregister-ScheduledTask -Confirm:$false",
                                   args={"path": lo.detail["path"], "name": lo.detail["name"], "dest": str(dest),
-                                        "exec": lo.detail.get("exec", "")}, strict=True)
+                                        "action": lo.detail.get("action", "")}, strict=True)
             elif lo.kind == "service":
                 v = {k: val for k, (val, _) in common.reg_values(
                     winreg.HKEY_LOCAL_MACHINE, f"SYSTEM\\CurrentControlSet\\Services\\{lo.target}").items()}
@@ -418,21 +493,20 @@ def remove_leftovers(leftovers: list[Leftover], progress=None) -> dict:
                 root, sub = common.split_key(lo.target)
                 common.reg_delete_tree(root, sub, view)
             elif lo.kind == "shortcut":
-                if safety.is_reparse(lo.target) or not lo.target.lower().endswith(".lnk"):
+                if safety.is_reparse(lo.target) or not lo.target.lower().endswith(".lnk") or not lo.detail.get("ident"):
                     raise PermissionError("not a plain shortcut")
-                quarantine.move_in(lo.target, lo.detail.get("program", ""), "shortcut")
+                # Moved through a handle, and only if it is still the very file that was reviewed.
+                quarantine.move_in(lo.target, lo.detail.get("program", ""), "shortcut", expect=lo.detail["ident"])
             elif lo.kind == "folder":
                 if (safety.is_reparse(lo.target) or safety.is_protected_dir(lo.target)
                         or safety.is_inside_windows(lo.target)):
                     raise PermissionError("protected folder")
-                try:
-                    now = list(safety.file_identity(lo.target, is_dir=True)[:2])
-                except OSError:
-                    now = None
-                if not lo.detail.get("ident") or now != list(lo.detail["ident"]):
-                    raise PermissionError("the folder was replaced since it was reviewed, so it was left alone")
-                # Moved, not deleted: it can be put back from the Uninstaller page.
-                quarantine.move_in(lo.target, lo.detail.get("program", ""), "folder", lo.detail.get("size", 0))
+                if not lo.detail.get("ident"):
+                    raise PermissionError("the folder wasn't identified when it was found, so it was left alone")
+                # Moved, not deleted, through a handle to the reviewed folder (checked on that same
+                # handle), so it can be put back from the Uninstaller page and can't be swapped first.
+                quarantine.move_in(lo.target, lo.detail.get("program", ""), "folder", lo.detail.get("size", 0),
+                                   expect=lo.detail["ident"])
             stats["removed"] += 1
         except Exception as e:
             stats["errors"].append(f"{lo.kind} {lo.target}: {e}")

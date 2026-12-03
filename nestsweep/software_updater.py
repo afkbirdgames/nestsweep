@@ -97,24 +97,34 @@ def _parse_winget_table(text: str) -> list[dict]:
     return rows
 
 
-def scan_apps() -> list[Product]:
+def scan_apps(notes: list | None = None) -> list[Product]:
+    """Apps winget can upgrade. An app listed more than once (same ID from two sources) is left
+    out with a note: which one would be installed can't be pinned down."""
     if not winget_available():
         raise FileNotFoundError("winget (App Installer) is not installed")
     cp = common.run([winget_path(), "upgrade", "--accept-source-agreements",
                      "--disable-interactivity"], timeout=300)
-    if cp.returncode != 0 and not re.search(r"^-{10,}$", cp.stdout, re.M):
+    if cp.returncode != 0:
+        # Even with a (partial) table printed, a failed run isn't a trustworthy list.
         raise RuntimeError(f"winget couldn't list updates (exit code {cp.returncode}): "
                            f"{(cp.stdout or cp.stderr).strip()[-300:]}")
     skipped = common.setting_get("su_skipped", {})
     ignored = set(common.setting_get("su_ignored", []))
     out = []
-    for r in _parse_winget_table(cp.stdout):
+    rows = _parse_winget_table(cp.stdout)
+    ids = [r.get("Id", "") for r in rows]
+    for dup in sorted({i for i in ids if i and ids.count(i) > 1}):
+        if notes is not None:
+            notes.append(f"{dup} is offered by more than one source, so it was left out.")
+    for r in rows:
         pid, avail = r.get("Id", ""), r.get("Available", "")
+        if ids.count(pid) > 1:
+            continue
         if not pid or not avail or not _WINGET_ID.match(pid):
             continue          # also drops ARP\\... / MSIX\\... entries winget can't upgrade by id
         if skipped.get(pid) == avail:
             continue
-        out.append(Product(pid, r.get("Name", pid), r.get("Version", ""), avail, r.get("Source", "winget"),
+        out.append(Product(pid, r.get("Name", pid), r.get("Version", ""), avail, r.get("Source", ""),
                            ignored=pid in ignored))
     return out
 
@@ -155,10 +165,12 @@ def update(products: list[Product], progress=None) -> list[Product]:
             p.status = "failed"
             continue
         # The exact version and source the user approved, not whatever is newest by now.
+        if not p.source or not re.fullmatch(r"[\w.-]{1,40}", p.source):
+            p.status = "failed"                # no source to pin: never let winget pick one
+            continue
         cmd = [winget_path(), "upgrade", "--id", p.id, "--exact", "--version", p.available_version,
-               "--silent", "--disable-interactivity", "--accept-package-agreements", "--accept-source-agreements"]
-        if p.source and re.fullmatch(r"[\w.-]{1,40}", p.source):
-            cmd += ["--source", p.source]
+               "--source", p.source, "--silent", "--disable-interactivity", "--accept-package-agreements",
+               "--accept-source-agreements"]
         cp = common.run(cmd, timeout=3600)
         out = cp.stdout.lower()
         if cp.returncode == 0:

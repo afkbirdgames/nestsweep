@@ -36,6 +36,12 @@ UAC). Install a few throwaway programs (a per-user app such as one installed to
 - A program installed on a second drive (D:): its folder is left in place with a message.
 - Swap a reviewed leftover folder for a different folder of the same name before confirming:
   refused.
+- Quarantine a program folder that contains a junction, then back up and restore a driver: both
+  still work, and nothing under `%ProgramData%\Nestsweep` is moved aside.
+- Edit the quarantine manifest so one entry points at another entry's slot, or at a path outside
+  its scope: Put back / Delete for good refuse.
+- Uninstaller that hands off to a differently named detached worker (e.g. a self-copy in %TEMP%):
+  leftovers aren't offered until it has exited.
 
 ## 4. Sleep and Startup (NS-06, NS-16)
 - Put a program with a running service to sleep, then hard-power-off the VM mid-way (use a
@@ -78,6 +84,23 @@ Use a test key and a private fork, or temporarily point `REPO` at a test reposit
 - Kill the process between the two renames (debugger breakpoint in `swap`): `Nestsweep.exe.old`
   remains; renaming it back restores the app (documented remaining risk).
 - Two windows can't run at once (second launch shows "already open").
+
+## 7b. Round 2 update checks (migration blocker, NEW-02, NEW-03, NEW-07)
+- **Exact packaged migration:** install the real v1.0.4 release exe, publish a signed 1.0.5 to a
+  test repo, update in-app. With Process Explorer, confirm the 1.0.5 process restarts once and runs
+  from its *own* `_MEI…` folder (not 1.0.4's), shows the 1.0.5 UI, and `Nestsweep.exe.old` is
+  removed only after the window has loaded. Repeat from 1.0.2 and 1.0.3.
+- Make the health file unwritable (deny write on `%LOCALAPPDATA%\Nestsweep\update-health.json`):
+  `.old` is kept; after 3 minutes the previous version is put back.
+- Make the new exe fail to launch (antivirus block / rename it away right after the swap): the
+  previous version is restored immediately and an error is shown.
+- Ship a test build with `rules.ini` missing from the bundle: no acknowledgement, rollback.
+- Elevated (also with another admin's credentials): **Update now** is disabled with "open
+  Nestsweep normally"; required-update lock still applies.
+- Start offline with a known required update, reconnect, press **Check again**: the update
+  installs without restarting the app.
+- Open a cleanup confirmation and let the update prompt arrive (slow network): the second dialog
+  waits; Tab and Escape affect only the open one.
 
 ## 8. Accessibility (NS-16)
 - Narrator: every dialog announces its title; buttons are reachable and announced.

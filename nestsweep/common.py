@@ -130,7 +130,12 @@ def relaunch_as_admin(extra_args: list[str] | None = None) -> bool:
     if not FROZEN and sys.argv and sys.argv[0].endswith("__main__.py"):
         args = ["-m", "nestsweep", *sys.argv[1:], *(extra_args or [])]
     params = subprocess.list2cmdline(args)
-    rc = ctypes.windll.shell32.ShellExecuteW(None, "runas", sys.executable, params, None, 1)
+    # The elevated copy must extract its own files, not reuse this process's (PyInstaller 6.10+).
+    os.environ["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+    try:
+        rc = ctypes.windll.shell32.ShellExecuteW(None, "runas", sys.executable, params, None, 1)
+    finally:
+        os.environ.pop("PYINSTALLER_RESET_ENVIRONMENT", None)
     return rc > 32
 
 

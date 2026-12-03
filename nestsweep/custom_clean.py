@@ -304,6 +304,25 @@ def _scan_file_key(r: Rule, folder: str, masks: list[str], flags: set[str], out:
             out.append(Finding(r.id, "dir", d, 0, base, base_id, ident))
 
 
+def reg_fingerprint(root: int, sub: str, value: str | None = None, depth: int = 0) -> str:
+    """A digest of exactly what a registry key (its values and every subkey, recursively) or one
+    value holds. Recorded in the plan and compared right before deleting, so a key that gained or
+    changed entries after the analysis is left alone."""
+    import hashlib
+    h = hashlib.sha256()
+    vals = common.reg_values(root, sub)
+    if value is not None:
+        h.update(repr(vals.get(value)).encode("utf-8", "replace"))
+        return h.hexdigest()
+    for name in sorted(vals):
+        h.update(repr((name, vals[name])).encode("utf-8", "replace"))
+    if depth > 32:
+        raise OSError("registry key is nested too deeply")
+    for child in sorted(common.reg_subkeys(root, sub)):
+        h.update(b"\x00k" + child.encode("utf-8", "replace") + reg_fingerprint(root, sub + "\\" + child, None, depth + 1).encode())
+    return h.hexdigest()
+
+
 def _scan_reg_key(r: Rule, key: str, value: str | None, out: list[Finding]) -> None:
     try:
         root, sub = common.split_key(key)
@@ -311,10 +330,13 @@ def _scan_reg_key(r: Rule, key: str, value: str | None, out: list[Finding]) -> N
         return
     if not common.reg_key_exists(root, sub):
         return
-    if value is None:
-        out.append(Finding(r.id, "reg", key))
-    elif value in common.reg_values(root, sub):
-        out.append(Finding(r.id, "reg", f"{key}|{value}"))
+    try:
+        if value is None:
+            out.append(Finding(r.id, "reg", key, ident=("reg", reg_fingerprint(root, sub))))
+        elif value in common.reg_values(root, sub):
+            out.append(Finding(r.id, "reg", f"{key}|{value}", ident=("reg", reg_fingerprint(root, sub, value))))
+    except OSError:
+        pass
 
 
 def recycle_bin_info() -> dict:
@@ -441,6 +463,9 @@ def clean(findings: list[Finding], progress=None) -> dict:
                         continue
                     key, _, value = f.target.partition("|")
                     root, sub = common.split_key(key)
+                    if not f.ident or tuple(f.ident) != ("reg", reg_fingerprint(root, sub, value or None)):
+                        stats["changed"] += 1           # gained or changed entries since the analysis
+                        continue
                     if value:
                         with winreg.OpenKey(root, sub, 0, winreg.KEY_SET_VALUE) as k:
                             winreg.DeleteValue(k, value)

@@ -25,7 +25,7 @@ even offline and even if an install attempt fails. Scans and undo keep working: 
 programs, switching back on what Nestsweep switched off, restoring driver backups and putting
 removed leftovers back. If the update can't install, the app links to the download page. The
 previous version is kept until the new one has fully started, and put back automatically if it
-doesn't.
+doesn't. Nestsweep updates itself only when it isn't running as administrator.
 
 Needs Windows 10 (1809 or later) or Windows 11 with the Microsoft Edge WebView2 Runtime, which
 Windows 11 and current Windows 10 already include.

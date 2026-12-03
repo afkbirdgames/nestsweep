@@ -64,6 +64,11 @@ def _all_entries() -> list[Entry]:
     return [e for e in entries if e.path and not safety.is_inside_windows(e.path)]
 
 
+def _sleep(seconds: float) -> None:
+    import time
+    time.sleep(seconds)
+
+
 def _service_running(svc: str) -> bool:
     return "RUNNING" in common.run(["sc", "query", svc]).stdout
 
@@ -135,9 +140,12 @@ def _restore_entry(e: Entry, orig: dict) -> None:
     part is verifiably back."""
     if e.entry_type == "service":
         key = f"{SVC}\\{e.name}"
-        v = {k: val for k, (val, _) in common.reg_values(winreg.HKEY_LOCAL_MACHINE, key).items()}
-        if not v:
+        state = common.reg_key_state(winreg.HKEY_LOCAL_MACHINE, key)
+        if state == "absent":
             return                                    # service is gone
+        if state != "present":
+            raise RuntimeError("its settings couldn't be read, so it wasn't counted as restored")
+        v = {k: val for k, (val, _) in common.reg_values(winreg.HKEY_LOCAL_MACHINE, key).items()}
         if safety.is_critical_service(e.name, v) or orig.get("origStartType") not in (2, 3, 4):
             raise PermissionError("protected service; left unchanged")
         with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, key, 0, winreg.KEY_SET_VALUE) as k:
@@ -148,6 +156,13 @@ def _restore_entry(e: Entry, orig: dict) -> None:
             cp = common.run(["sc", "start", e.name])
             if cp.returncode not in (0, 1056):        # 1056: already running
                 raise RuntimeError(f"its setting is back, but it didn't start ({cp.returncode})")
+            # "Start requested" isn't "running": a service can fail moments later.
+            for _ in range(15):
+                if _service_running(e.name):
+                    break
+                _sleep(1)
+            else:
+                raise RuntimeError("its setting is back, but it stopped again right after starting")
     elif orig.get("origEnabled"):
         item = startup_manager.StartupItem(**e.detail["item"])
         try:

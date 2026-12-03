@@ -52,8 +52,9 @@ def _ensure_backup_dir() -> Path:
         raise PermissionError("Driver backups need administrator rights.")
     safety.secure_machine_root()
     BACKUP_DIR.mkdir(exist_ok=True)
-    if safety.is_reparse(str(BACKUP_DIR)):
-        raise PermissionError("the driver backup folder isn't a plain folder")
+    if not safety.driver_area_trusted():
+        raise PermissionError("the driver backup folder can be changed by non-administrators or contains links, "
+                              "so nothing was backed up")
     return BACKUP_DIR
 
 
@@ -306,7 +307,7 @@ def restore(dev: Device, file_name: str) -> dict:
         raise PermissionError("Restoring drivers requires administrator rights.")
     if not file_name:
         raise ValueError("Pick which backup to restore.")
-    if not safety.machine_root_trusted():
+    if not safety.driver_area_trusted():
         raise PermissionError("Nestsweep's backup folder doesn't have administrator-only permissions any more, "
                               "so nothing from it will be installed.")
     known = _known_backups()
@@ -318,16 +319,28 @@ def restore(dev: Device, file_name: str) -> dict:
         raise FileNotFoundError(f"{file_name} is missing from the backup folder.")
     digest = _sha256(path)
     side = BACKUP_DIR / (file_name + ".json")
-    side_sha = json.loads(side.read_text(encoding="utf-8")).get("sha256") if side.is_file() else info.get("sha256")
+    if side.is_file():
+        side_sha = json.loads(side.read_text(encoding="utf-8")).get("sha256")
+    elif safety.admin_only(str(path)):
+        side_sha = info.get("sha256")    # made before 1.0.5: the file itself must be admin-only
+    else:
+        raise PermissionError("This backup has no administrator-only record and its own permissions aren't "
+                              "administrator-only, so it won't be installed.")
     if digest != info.get("sha256") or digest != side_sha:
         raise PermissionError("The backup file has been changed since it was made, so it won't be installed.")
-    if not dev.hardware_ids:
+    # Work from a fresh device list, not the scan the dialog was built from: the device must be
+    # connected right now, and its current hardware ID is the one used.
+    live = scan_devices()
+    target = next((d for d in live if d.id == dev.id), None)
+    if target is None:
+        raise FileNotFoundError(f"{dev.name} isn't connected right now, so nothing was restored.")
+    if not target.hardware_ids:
         raise ValueError(f"{dev.name} has no hardware ID to install onto.")
-    hwid = dev.hardware_ids[0]
+    hwid = target.hardware_ids[0]
     # Windows installs onto every present device with this hardware ID. If another device shares
     # it, restoring here would silently change that one too: refuse (Device Manager's per-device
     # "Roll Back Driver" is the safe tool for that case).
-    others = [d for d in scan_devices() if d.id != dev.id and _hw_match(hwid, d.hardware_ids)]
+    others = [d for d in live if d.id != dev.id and _hw_match(hwid, d.hardware_ids)]
     if others:
         raise PermissionError(f"{len(others)} other device(s) ({', '.join(d.name for d in others[:3])}) share this "
                               "hardware ID and would be changed too, so Nestsweep won't restore it. Use Device "
@@ -402,7 +415,7 @@ def update(devices: list[Device], restore_point: bool = True, progress=None) -> 
         if not _package_ok(u, live):
             skipped.append(f"{d.name}: not eligible any more; scan again")
             continue
-        packages[key] = {"update": u, "group": group}
+        packages[key] = {"update": u, "group": group, "state": _group_state(group)}
     if not packages:
         return {"results": [], "skipped": skipped}
     made_rp = False
@@ -429,6 +442,23 @@ def update(devices: list[Device], restore_point: bool = True, progress=None) -> 
             skipped.append(f"{pk['update'].get('Title') or 'Driver'}: not installed because " + "; ".join(reasons))
         else:
             ready.append(key)
+    if ready:
+        # The restore point and exports take a while: check once more, right before installing,
+        # that every package still lands on exactly the same devices, still on the drivers that
+        # were backed up.
+        if progress:
+            progress("Checking devices once more")
+        now = scan_devices()
+        still = []
+        for key in ready:
+            pk = packages[key]
+            group = affected_devices(pk["update"], now)
+            if _group_state(group) != pk["state"]:
+                skipped.append(f"{pk['update'].get('Title') or 'Driver'}: devices or their drivers changed during the "
+                               "backup, so it wasn't installed; scan again")
+            else:
+                still.append(key)
+        ready = still
     results = []
     if ready:
         if progress:
@@ -437,6 +467,11 @@ def update(devices: list[Device], restore_point: bool = True, progress=None) -> 
         for r in results:
             common.journal_add("driver_updater", r["Id"], "update", r)
     return {"results": results, "skipped": skipped, "requested": len(ready)}
+
+
+def _group_state(group: list[Device]) -> list[tuple[str, str, str]]:
+    """Which devices, on which driver package and version: compared before and after backups."""
+    return sorted((g.id, g.inf_name.lower(), g.driver_version) for g in group)
 
 
 def set_ignored(device_id: str, on: bool) -> None:

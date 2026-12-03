@@ -2,9 +2,10 @@ name: Build Nestsweep.exe
 
 # Releases (see RELEASING.md):
 #   push a v* tag -> this builds, tests and checks the exe, records a signed build-provenance
-#   attestation, and attaches the exe to a *draft* release. Nothing here can sign an update or
-#   replace the files of a published release: the maintainer signs the manifest on their own PC,
-#   uploads it to the draft and publishes it, and immutable releases lock it from then on.
+#   attestation, and creates a new *draft* release with the exe. It never uploads into a release
+#   that already exists (draft or published), so it can't replace anything. The maintainer signs
+#   the manifest on their own PC, uploads it to the draft and publishes it; immutable releases
+#   lock it from then on.
 on:
   push:
     branches: [main]
@@ -95,21 +96,20 @@ jobs:
         with:
           name: Nestsweep
           path: dist
-      - name: Attach to a draft release (a published release is never touched)
+      - name: Create the draft release (an existing release, draft or not, is never touched)
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          if gh release view "$TAG" --repo "$REPO" --json isDraft > release.json 2>/dev/null; then
-            if [ "$(jq -r .isDraft release.json)" != "true" ]; then
-              echo "::error::$TAG is already published. Its files are never replaced; release a new version instead."
-              exit 1
-            fi
-            gh release upload "$TAG" dist/Nestsweep.exe dist/Nestsweep.exe.sha256 --clobber --repo "$REPO"
-          else
-            gh release create "$TAG" --repo "$REPO" --draft --verify-tag --title "Nestsweep ${TAG#v}" \
-              --notes "Draft. Before publishing: sign with tools/release_sign.py and upload Nestsweep.release.json (see RELEASING.md)." \
-              dist/Nestsweep.exe dist/Nestsweep.exe.sha256
+          # One build per tag: no uploads into an existing release, so nothing can be replaced
+          # (and nothing can race with the maintainer publishing it). To rebuild, delete the draft
+          # and its tag, then tag again.
+          if gh release view "$TAG" --repo "$REPO" > /dev/null 2>&1; then
+            echo "::error::A release for $TAG already exists. Nothing was uploaded; release a new version instead."
+            exit 1
           fi
+          gh release create "$TAG" --repo "$REPO" --draft --verify-tag --title "Nestsweep ${TAG#v}" \
+            --notes "Draft. Before publishing: sign with tools/release_sign.py and upload Nestsweep.release.json (see RELEASING.md)." \
+            dist/Nestsweep.exe dist/Nestsweep.exe.sha256

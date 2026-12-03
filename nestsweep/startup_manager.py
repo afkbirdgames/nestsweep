@@ -242,12 +242,21 @@ def disabled_by_nestsweep(item: StartupItem) -> bool:
     """Was this entry last switched off by Nestsweep? (Switching it back on is then an undo,
     which stays allowed while a required safety update is pending.)"""
     d = item.detail or {}
-    if d.get("kind") == "service":
-        return bool(common.journal_open("startup_manager", "svc:" + d["service"]))
+    import json
     with common.db() as c:
-        r = c.execute("SELECT action FROM journal WHERE feature='startup_manager' AND subject=? ORDER BY id DESC LIMIT 1",
-                      (item.id,)).fetchone()
-    return bool(r) and r["action"] == "disable"
+        rows = c.execute("SELECT action, data FROM journal WHERE feature='startup_manager' AND subject=? ORDER BY id DESC",
+                         (item.id,)).fetchall()
+    # The latest switch-off counts even if it didn't finish (it may have changed the entry); a
+    # switch-on that didn't finish is ignored, so a failed undo can be retried.
+    r = next((x for x in rows if x["action"] != "enable" or json.loads(x["data"]).get("done")), None)
+    if not r or r["action"] != "disable":
+        return False
+    # Still the same entry that was switched off: same name, same command, same kind of entry.
+    was = json.loads(r["data"])
+    same = (was.get("name"), was.get("command"), (was.get("detail") or {}).get("kind")) == (item.name, item.command, d.get("kind"))
+    if d.get("kind") == "service":
+        same = same and bool(common.journal_open("startup_manager", "svc:" + d["service"]))
+    return same
 
 
 def needs_care(item: StartupItem) -> bool:
@@ -274,8 +283,11 @@ def exists(item: StartupItem) -> bool:
 
 
 def set_enabled(item: StartupItem, enable: bool) -> None:
+    """The record is written before the change (so a crash right after still leaves Nestsweep's
+    undo knowing it made it), and again afterwards as "done"."""
     d = item.detail or {}
     kind = d.get("kind")
+    row = common.journal_add("startup_manager", item.id, "enable" if enable else "disable", asdict(item))
     if kind in ("reg", "file"):
         if not d.get("approved"):
             raise ValueError("RunOnce entries can only be deleted")
@@ -336,7 +348,7 @@ def set_enabled(item: StartupItem, enable: bool) -> None:
                 winreg.SetValueEx(k, d["clsid"], 0, winreg.REG_SZ, item.name)
     else:
         raise ValueError(f"cannot toggle {item.item_type}")
-    common.journal_add("startup_manager", item.id, "enable" if enable else "disable", asdict(item))
+    common.journal_note(row, {"done": True})
 
 
 def delete(item: StartupItem) -> None:

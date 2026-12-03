@@ -20,10 +20,15 @@ Mandatory safety updates
 
 Replacing the running copy
   A running exe can't be overwritten, but Windows lets it be renamed: the running copy becomes
-  Nestsweep.exe.old and the new file takes its place. The old copy is only deleted once the new
-  version has fully started (mark_healthy, called from Api.app_ready). Until then the old process
-  waits in the background (watch_new_version) and puts the previous version back if the new one
-  doesn't start.
+  Nestsweep.exe.old and the new file takes its place. The update is a recorded transaction
+  (update_pending, with a random id) written *before* the swap. The new copy is started with a
+  fresh PyInstaller environment, and if it can't be started the swap is undone on the spot. Once
+  the new version has fully started (the UI loaded its data: Api.app_ready) it writes a health
+  acknowledgement naming that transaction; only after that write succeeds is the old copy removed.
+  Until then the old process waits in the background (watch_new_version) and puts the previous
+  version back if no acknowledgement for *its* transaction, from the process it launched, arrives.
+  In-app updates run only without administrator rights, so the old and new copies always share
+  the same profile (and the new one is never started across accounts).
 
 Nestsweep.exe.sha256 is still published, but only for copies older than 1.0.5, which can't check
 signatures. This version never uses it.
@@ -40,6 +45,7 @@ import sys
 import tempfile
 import time
 import urllib.request
+import uuid
 from pathlib import Path
 
 from . import __version__, common
@@ -302,6 +308,9 @@ def install(info: dict, progress=None, state: State | None = None) -> str:
     state = state or State()
     if not common.FROZEN:
         raise RuntimeError("Running from source: update with git pull instead.")
+    if common.is_admin():
+        raise PermissionError("Nestsweep updates itself only when it isn't running as administrator. Close it "
+                              "and open it normally, then install the update.")
     if not (info.get("available") and info.get("verified") and _release_file(info.get("exe_url"))
             and re.fullmatch(r"[0-9a-f]{64}", str(info.get("sha256") or ""))
             and isinstance(info.get("size"), int) and MIN_EXE_BYTES < info["size"] <= MAX_EXE_BYTES):
@@ -327,28 +336,47 @@ def install(info: dict, progress=None, state: State | None = None) -> str:
         if progress:
             progress("Checking the download")
         verify(tmp_path, info["sha256"], info["size"], str(current))
-        old = swap(current, tmp_path)
+        # The transaction is on disk before anything is renamed, so a crash at any point leaves a
+        # record of which copy is the previous one.
+        state.set("update_pending", {"txn": uuid.uuid4().hex, "from": __version__, "to": info["latest"],
+                                     "exe": str(current), "old": str(old_path(current)), "time": time.time()})
+        try:
+            swap(current, tmp_path)
+        except Exception:
+            state.set("update_pending", None)
+            raise
     except Exception:
         try:
             tmp_path.unlink()
         except OSError:
             pass
         raise
-    state.set("update_pending", {"from": __version__, "to": info["latest"], "exe": str(current),
-                                 "old": str(old), "time": time.time()})
     return str(current)
 
 
+def start_new_version(exe: str, state: State | None = None):
+    """Start the swapped-in copy. If that fails, put the previous version back right away and
+    raise, so the update never ends with nobody watching it."""
+    state = state or State()
+    try:
+        return relaunch(exe)
+    except Exception:
+        pending = state.get("update_pending")
+        if pending:
+            rollback(pending, None, state, launch=False)
+            state.set("update_failed", None)    # reported right now, not again at the next start
+        raise
+
+
 def relaunch(exe: str):
-    """Start the new copy with normal rights, even if this copy was running as administrator:
-    Explorer launches it as the signed-in user. Returns the Popen when the process is ours to watch."""
-    common.release_instance_lock()            # the new copy waits for this
+    """Start `exe` as an independent Nestsweep (fresh PyInstaller environment, so it extracts its
+    own files instead of reusing this process's). Returns the Popen, which the watcher uses."""
+    from .__main__ import fresh_env
     if common.is_admin():
-        subprocess.Popen([os.path.join(os.environ.get("SystemRoot") or r"C:\Windows", "explorer.exe"), exe],
-                         close_fds=True)
-        return None
+        raise PermissionError("not restarting across accounts from an elevated copy")
+    common.release_instance_lock()            # the new copy waits for this
     flags = 0x00000008 | 0x00000200      # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
-    return subprocess.Popen([exe], close_fds=True, creationflags=flags, cwd=os.path.dirname(exe))
+    return subprocess.Popen([exe], close_fds=True, creationflags=flags, cwd=os.path.dirname(exe), env=fresh_env())
 
 
 # ---------------------------------------------------------------- health check and rollback
@@ -361,21 +389,26 @@ def _same_path(a: str, b: str) -> bool:
     return os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
 
 
-def mark_healthy(state: State | None = None, exe: str | None = None) -> None:
+def mark_healthy(state: State | None = None, exe: str | None = None) -> bool:
     """Called once this copy has fully started (the UI loaded its data and reached Python).
-    Only now is the previous version's .old copy removed."""
+    Writes the health acknowledgement for the pending update, and only if that write succeeded
+    removes the previous version's .old copy. Returns False when it left things in place."""
     state = state or State()
     exe = exe or sys.executable
-    try:
-        health_file().write_text(json.dumps({"version": __version__, "pid": os.getpid(), "time": time.time()}),
-                                 encoding="utf-8")
-    except OSError:
-        pass
     if not common.FROZEN and exe == sys.executable:
-        return
+        return False
     pending = state.get("update_pending")
     if pending and not (pending.get("to") == __version__ and _same_path(pending.get("exe", ""), exe)):
-        return                     # some other copy's update is in flight; leave its files alone
+        return False               # some other copy's update is in flight; leave its files alone
+    if pending:
+        ack = {"txn": pending.get("txn"), "version": __version__, "pid": os.getpid(), "ppid": os.getppid(),
+               "time": time.time()}
+        try:
+            tmp = health_file().with_suffix(".tmp")
+            tmp.write_text(json.dumps(ack), encoding="utf-8")
+            os.replace(tmp, health_file())
+        except OSError:
+            return False           # no acknowledgement written: keep the previous copy
     for leftover in (old_path(Path(exe)), Path(exe).with_name(Path(exe).name + ".failed")):
         try:
             if leftover.exists():
@@ -384,14 +417,19 @@ def mark_healthy(state: State | None = None, exe: str | None = None) -> None:
             pass
     if pending:
         state.set("update_pending", None)
+    return True
 
 
-def _healthy_since(version: str, since: float) -> bool:
+def _acknowledged(pending: dict, proc=None) -> bool:
+    """The health file acknowledges exactly this transaction, from the process we launched (a
+    one-file exe runs Python in a child of the process Popen started, hence ppid)."""
     try:
         h = json.loads(health_file().read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return False
-    return h.get("version") == version and float(h.get("time", 0)) >= since
+    if not pending.get("txn") or h.get("txn") != pending.get("txn") or h.get("version") != pending.get("to"):
+        return False
+    return proc is None or proc.pid in (h.get("pid"), h.get("ppid"))
 
 
 def watch_new_version(proc=None, state: State | None = None, timeout: float = HEALTH_TIMEOUT,
@@ -404,9 +442,9 @@ def watch_new_version(proc=None, state: State | None = None, timeout: float = HE
         return "ok"
     deadline = now() + timeout
     while now() < deadline:
-        if _healthy_since(pending["to"], pending["time"]):
+        if _acknowledged(pending, proc):
             return "ok"
-        if proc is not None and proc.poll() is not None and not _healthy_since(pending["to"], pending["time"]):
+        if proc is not None and proc.poll() is not None and not _acknowledged(pending, proc):
             break                 # the new copy exited without ever starting properly
         sleep(1)
     rollback(pending, proc, state)
@@ -417,6 +455,9 @@ def rollback(pending: dict, proc=None, state: State | None = None, launch=True) 
     """Put the kept previous version back in place and start it."""
     state = state or State()
     cur, old = Path(pending["exe"]), Path(pending["old"])
+    if not _same_path(str(old), str(old_path(cur))):
+        state.set("update_pending", None)
+        return                   # not a record this code wrote; touch nothing
     if proc is not None and proc.poll() is None:
         common.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], timeout=30)
     if not old.exists():

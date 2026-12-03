@@ -6,13 +6,16 @@ GitHub, CI or this repository.
       and prints the PUBLIC_KEYS line to paste into nestsweep/updater.py. Do this once. Back the
       key folder up somewhere offline: losing it means existing installs can't verify updates.
 
-  python tools/release_sign.py sign --exe Nestsweep.exe --version 1.0.5 [--min-safe 1.0.5]
-                                    [--notes-file notes.txt] [--expect-sha256 <CI digest>]
-      Writes Nestsweep.release.json next to the exe: the signed manifest the app checks. By default
-      the release is a mandatory safety update (--min-safe = --version). For an optional release
-      pass the previous minimum, e.g. --min-safe 1.0.5 for a 1.0.6 that isn't safety-critical.
-      --expect-sha256 should be the digest CI printed for the build, so you only sign the exe CI
-      built from the tagged source.
+  python tools/release_sign.py sign --exe Nestsweep.exe --version 1.0.5 --expect-sha256 <CI digest>
+                                    [--min-safe 1.0.5] [--notes-file notes.txt]
+      Writes Nestsweep.release.json next to the exe: the signed manifest the app checks. Before the
+      key is even opened it requires, and refuses on any mismatch:
+        * the exe's SHA-256 equals --expect-sha256 (the digest the CI run printed),
+        * the exe's own version resource says --version,
+        * GitHub's build-provenance attestation for this exact file was made by this repository's
+          build.yml, for tag v<version>, on a GitHub-hosted runner (needs the GitHub CLI, `gh`).
+      By default the release is a mandatory safety update (--min-safe = --version). For an optional
+      release pass the previous minimum, e.g. --min-safe 1.0.5 for a 1.0.6 that isn't safety-critical.
 
   python tools/release_sign.py verify --manifest Nestsweep.release.json --exe Nestsweep.exe
       Checks a manifest and exe exactly as the app will (using the keys in updater.py).
@@ -26,10 +29,12 @@ import hashlib
 import json
 import os
 import re
+import subprocess
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+REPO = "afkbirdgames/nestsweep"
 KEY_DIR = Path(os.environ.get("USERPROFILE") or Path.home()) / ".nestsweep-release-key"
 KEY_FILE = "nestsweep-release.key.pem"
 
@@ -87,6 +92,32 @@ def _v(s: str) -> str:
     return s
 
 
+def exe_version(path: Path) -> str:
+    """ProductVersion from the exe's own version resource (pefile is a pinned build dependency)."""
+    import pefile
+    pe = pefile.PE(str(path), fast_load=True)
+    pe.parse_data_directories(directories=[pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_RESOURCE"]])
+    for info in getattr(pe, "FileInfo", None) or []:
+        for entry in info:
+            for table in getattr(entry, "StringTable", []) or []:
+                v = table.entries.get(b"ProductVersion")
+                if v:
+                    return v.decode("utf-8", "replace").strip()
+    return ""
+
+
+def attestation_ok(exe: Path, version: str) -> tuple[bool, str]:
+    """GitHub's provenance attestation: this file, built by build.yml in this repo for this tag."""
+    identity = f"https://github.com/{REPO}/.github/workflows/build.yml@refs/tags/v{version}"
+    cmd = ["gh", "attestation", "verify", str(exe), "--repo", REPO, "--cert-identity", identity,
+           "--source-ref", f"refs/tags/v{version}", "--deny-self-hosted-runners", "--format", "json"]
+    try:
+        cp = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return False, f"couldn't run the GitHub CLI ({e})"
+    return cp.returncode == 0, (cp.stderr or cp.stdout).strip()[-500:]
+
+
 def sign(args) -> int:
     sys.path.insert(0, str(ROOT))
     from nestsweep import updater
@@ -96,10 +127,22 @@ def sign(args) -> int:
         print("That isn't a Windows exe.", file=sys.stderr)
         return 1
     sha = hashlib.sha256(data).hexdigest()
-    if args.expect_sha256 and sha != args.expect_sha256.strip().lower():
+    if not re.fullmatch(r"[0-9a-f]{64}", (args.expect_sha256 or "").strip().lower()):
+        print("--expect-sha256 (the digest from the CI run summary) is required.", file=sys.stderr)
+        return 1
+    if sha != args.expect_sha256.strip().lower():
         print(f"The exe's SHA-256 is {sha}, not the one CI reported. Not signing.", file=sys.stderr)
         return 1
     version = _v(args.version)
+    embedded = exe_version(exe)
+    if embedded != version:
+        print(f"The exe says it is version {embedded or '(none)'}, not {version}. Not signing.", file=sys.stderr)
+        return 1
+    ok, why = attestation_ok(exe, version)
+    if not ok:
+        print(f"GitHub's build attestation for this exe doesn't check out for v{version}: {why}\nNot signing.",
+              file=sys.stderr)
+        return 1
     min_safe = _v(args.min_safe or version)
     if tuple(map(int, min_safe.split("."))) > tuple(map(int, version.split("."))):
         print("--min-safe can't be newer than --version.", file=sys.stderr)
@@ -145,7 +188,7 @@ def main(argv=None) -> int:
     s.add_argument("--version", required=True)
     s.add_argument("--min-safe")
     s.add_argument("--notes-file")
-    s.add_argument("--expect-sha256")
+    s.add_argument("--expect-sha256", required=True)
     s.add_argument("--key")
     v = sub.add_parser("verify")
     v.add_argument("--manifest", required=True)

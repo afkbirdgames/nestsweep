@@ -303,7 +303,7 @@ class UpdateSourceTest(unittest.TestCase):
         self.assertNotIn("mark_healthy", api_src.split("def app_info")[1].split("def app_ready")[0])
         js = Path(updater.__file__).with_name("ui").joinpath("app.js").read_text(encoding="utf-8")
         boot = js.split("async function boot()")[1].split("\n  }")[0]
-        self.assertLess(boot.index("refreshOverview"), boot.index('call("app_ready")'))
+        self.assertLess(boot.index('call("overview")'), boot.index('call("app_ready")'))
 
 
 class DriverMatchTest(unittest.TestCase):

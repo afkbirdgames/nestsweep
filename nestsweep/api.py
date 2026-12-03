@@ -70,6 +70,7 @@ class Api:
         self._update: dict | None = None
         self._update_lock = threading.Lock()
         self._ready = False
+        self._closing = False
         self._plans: dict[str, dict] = {}
         self.after_close = None          # run by app.main once the window has closed (update watch)
         self._cache: dict[str, dict] = {"un": {}, "lo": {}, "po": {}, "sm": {}, "su": {}, "du": {}}
@@ -107,15 +108,19 @@ class Api:
         working: the previous version's kept copy is removed and a waiting old copy stands down."""
         if not self._ready:
             self._ready = True
-            updater.mark_healthy()
+            updater.mark_healthy()        # keeps the previous copy if the acknowledgement can't be written
         return True
 
     # ------------------------------------------------------------- self-update and the safety gate
 
     def _update_info(self, refresh: bool = False) -> dict:
+        """The latest check. A check that failed (offline) is retried after a minute, so a known
+        required update becomes installable as soon as the connection is back."""
         with self._update_lock:
-            if refresh or self._update is None:
-                self._update = updater.check()
+            stale = self._update is not None and self._update.get("error") and \
+                time.time() - self._update.get("_at", 0) > 60
+            if refresh or self._update is None or stale:
+                self._update = dict(updater.check(), _at=time.time())
             return self._update
 
     def _gate(self, recovery: bool) -> None:
@@ -131,23 +136,26 @@ class Api:
     def update_status(self, refresh: bool = False):
         """Latest-release check, done once per launch unless refresh is asked for."""
         info = self._update_info(refresh)
-        return {k: v for k, v in info.items() if k not in ("exe_url", "sha256")}
+        return {k: v for k, v in info.items() if k not in ("exe_url", "sha256", "_at")}
 
     @_endpoint
     def update_install(self):
         with self._update_lock:
-            info = self._update if self._update and self._update.get("available") else updater.check()
+            info = self._update if self._update and self._update.get("available") else dict(updater.check(), _at=time.time())
             self._update = info
         if not self._change_lock.acquire(blocking=False):
             raise BusyError("Wait for the current change to finish, then update.")
         try:
             exe = updater.install(info, progress=lambda m: self._progress("update", m))
+            proc = updater.start_new_version(exe)       # rolls back on the spot if it can't start
+            # This process stays alive (window closed) until the new version acknowledges this
+            # update, and puts this version back if it doesn't. The change lock is held until
+            # the window closes, so nothing else can start in between.
+            self.after_close = lambda: updater.watch_new_version(proc)
+            self._closing = True
         finally:
-            self._change_lock.release()
-        proc = updater.relaunch(exe)
-        # This process stays alive (window closed) until the new version reports it started,
-        # and puts this version back if it doesn't.
-        self.after_close = lambda: updater.watch_new_version(proc)
+            if not getattr(self, "_closing", False):
+                self._change_lock.release()
         threading.Timer(0.5, lambda: self._window and self._window.destroy()).start()
         return True
 
@@ -430,7 +438,7 @@ class Api:
         if software_updater.winget_available():
             self._progress("updates", "Asking winget which apps have newer versions")
             try:
-                items += software_updater.scan_apps()
+                items += software_updater.scan_apps(problems)
             except Exception as e:           # never shown as "everything is up to date"
                 problems.append(f"App updates couldn't be checked: {e}")
         else:
@@ -473,7 +481,21 @@ class Api:
                 "attention": bool(d.update) or driver_updater.needs_attention(d.problem_code),
                 "update": {"title": u.get("Title", ""), "date": (u.get("DriverVerDate") or "")[:10]} if d.update else None,
                 "backups": list(d.backups), "can_backup": d.inf_name.lower().startswith("oem"),
-                "affected": [self._cache["du"][a].name if a in self._cache["du"] else a for a in d.affected]}
+                "affected": self._affected_json(d)}
+
+    def _affected_json(self, d):
+        """Every device the offered package would install on, one entry per device instance
+        (identical devices share a name, so each gets its instance ID as a label)."""
+        out = []
+        for a in d.affected:
+            dev = self._cache["du"].get(a)
+            name = dev.name if dev else a
+            out.append({"id": a, "name": name, "label": a.rsplit("\\", 1)[-1]})
+        names = [o["name"] for o in out]
+        for o in out:
+            if names.count(o["name"]) == 1:
+                o["label"] = ""
+        return out
 
     @_endpoint
     def du_scan(self):

@@ -12,27 +12,30 @@ Behavior that can only be proven on real Windows is listed in [VM-TESTING.md](VM
 
 ## Summary
 
-| ID | Finding (short) | Audit | Status | Main changes |
+Statuses reflect both rounds. Round 1 overstated three items (NS-09, NS-11, NS-13); the re-audit
+was right, and they are corrected below. See "Round 2" for the re-audit's findings.
+
+| ID | Finding (short) | Audit | Status after round 2 | Main changes |
 |---|---|---|---|---|
-| NS-01 | Updater accepts unsigned executables | Critical | **Fixed**; key setup needed before release | Ed25519-signed release manifest (version, tag, channel, SHA-256, size, minimum safe version); persistent replay/downgrade floor; every redirect checked first |
-| NS-02 | One elevation grants admin to the whole app | High | **Mitigated**; broker **Deferred** | No per-user or Store uninstall while elevated; elevated winget runs only from its protected package folder; other-account elevation warned; one instance |
-| NS-03 | Recommended Cleanup can delete working files | High | **Fixed** | Clean deletes only the approved, identified plan (no rescan); per-file identity check right before delete; %TEMP% rule only on Windows' own temp; personal folders refused; real folders shown |
-| NS-04 | Recycle Bin emptied by bulk selection | High | **Fixed** | No longer a rule; separate operation and dialog; empties only the count and size shown; HRESULT checked |
-| NS-05 | Leftover deletion trusts inferred ownership | High | **Fixed** (files); **Mitigated** (registry, services, tasks) | Only the registered install folder is pre-ticked; everything re-checked before removal; folders and shortcuts quarantined with one-click restore |
-| NS-06 | Sleep/Startup lose recovery state or misreport | High | **Fixed**; SCM APIs **Deferred** | Recovery record committed (synchronous=FULL) before any change; live state captured; service start verified; records closed only after success; one change at a time |
-| NS-07 | Driver approval/backup narrower than the WUA package | High | **Mitigated + Restricted**; **Needs verification** | Class allowlist; unknown dates refused; exact revision installed; all affected devices listed, re-enumerated live and backed up; built-in drivers need a verified restore point |
-| NS-08 | Driver Restore can force onto several devices | High | **Restricted + Mitigated** | Restore refused when another device shares the hardware ID; user picks the backup; exactly one matching INF; installed version read back |
-| NS-09 | Privileged recovery trusts weak state | High | **Fixed** | Effective permissions of `%ProgramData%\Nestsweep` checked before every backup, restore and quarantine; second digest in the admin-only folder; staging moved off `%TEMP%` |
-| NS-10 | No crash-safe commit or rollback for self-update | High | **Mitigated** | Old copy kept until the new version fully starts; old process waits and rolls back automatically; one instance; fsync before swap |
-| NS-11 | CI can replace published binaries | High | **Fixed** in CI; repo settings needed; SBOM **Deferred** | Tag builds only create/update a *draft*; published releases are never touched; no re-attach trigger; hash-pinned inputs; build-provenance attestation; manifest signed off-CI against the CI digest |
-| NS-12 | Mandatory update is UI-only and fails open | Medium | **Fixed** | Enforced in the backend; first change waits for the check; known requirement persists offline and after failed installs; read-only and undo stay available |
-| NS-13 | WinGet installs a different version than reviewed | Medium | **Fixed**; post-install check **Deferred** | `--version` and `--source` pinned; untranslatable output and failed scans reported, never shown as "no updates" |
-| NS-14 | Failed/running uninstaller can trigger leftover cleanup | Medium | **Fixed** | Leftovers only after exit code 0, no helper still running and a registration confirmed absent (unreadable counts as present); fresh program list per uninstall |
-| NS-15 | Failed operations shown as successful | Medium | **Fixed** | Every action checks its result; WUA reports per-update download/install codes; driver scan problems shown; red toast when nothing installed; optional/browse-only patches excluded |
-| NS-16 | Keyboard/confirmation behavior invites accidents | Medium | **Fixed**; **Needs verification** (Narrator, high DPI) | Dialogs open on Cancel, trap and restore focus, are labelled; services, tasks and sensitive helpers need confirmation to switch off; under a required update only undo can switch items on |
-| NS-17 | v1.0.0 Drivers scan crashes | Medium | **Fixed** (since 1.0.1); outreach needed | Regression test kept; v1.0.0/1.0.1 have no updater, so their users must be told to re-download |
-| NS-18 | Provenance and binary notices incomplete | Medium | **Fixed** (notices); **Needs verification** (provenance) | Full license texts generated from the build environment, bundled and shown in the app; `docs/PROVENANCE.md` register for the maintainer to complete |
-| NS-19 | Local build can checksum a stale exe | Low | **Fixed** | Every step's exit code checked; `dist\` emptied first; exe must be newer than the build start and carry the source version before any checksum |
+| NS-01 | Updater accepts unsigned executables | Critical | **Fixed** in code; key provisioning and the one unsigned 1.0.4→1.0.5 hop **Need verification** | Ed25519 manifest; replay floor; redirects checked first; mandatory signing provenance (NEW-10) |
+| NS-02 | One elevation grants admin to the whole app | High | **Mitigated**; broker **Deferred** | No per-user/Store uninstall, and no self-update, while elevated; protected winget path; one instance per session |
+| NS-03 | Recommended Cleanup can delete working files | High | **Fixed** | Approved plan, identity re-checked on a handle that shuts out writers; registry fingerprints (NEW-08) |
+| NS-04 | Recycle Bin emptied by bulk selection | High | **Fixed** (bulk path); separate action **Mitigated** (NEW-09) | Separate operation; refuses if count or size changed; wording no longer promises exact contents |
+| NS-05 | Leftover deletion trusts inferred ownership | High | **Fixed** (files, shortcuts); **Mitigated** (registry, services, tasks) | Opt-in; moved through a handle to the reviewed object; tasks compared on program, arguments and folder; quarantine records slot- and identity-bound (NEW-01) |
+| NS-06 | Sleep/Startup lose recovery state or misreport | High | **Fixed**; SCM APIs **Deferred** | Records before every change (Startup too); unreadable service never "restored"; start verified as running |
+| NS-07 | Driver approval narrower than the WUA package | High | **Mitigated + Restricted**; compatible IDs **Need verification** | Allowlist; exact revision; every instance listed (NEW-06); re-checked after backups |
+| NS-08 | Driver Restore can force onto several devices | High | **Restricted + Mitigated** | Fresh enumeration: target must be connected, no other device sharing its hardware ID |
+| NS-09 | Privileged recovery trusts weak state | High | **Fixed** (round 1 claim was inaccurate) | Per-area trust checks incl. child ACLs; legacy backups need an admin-only file; quarantine checks its own trust; own folder never hidden (NEW-05) |
+| NS-10 | No crash-safe commit or rollback for self-update | High | **Mitigated** | Transaction before swap; rollback on launch failure; acknowledgement bound to transaction and process; old copy kept until it is written (NEW-02, NEW-03) |
+| NS-11 | CI can replace published binaries | High | **Fixed** in CI (round 1 claim was inaccurate); repo settings needed | Tag builds only ever *create* a draft; no uploads into an existing release (NEW-04) |
+| NS-12 | Mandatory update is UI-only and fails open | Medium | **Fixed** | Backend gate; failed checks retried after a minute; persistent "Check again" (NEW-07) |
+| NS-13 | WinGet installs a different version than reviewed | Medium | **Fixed** (round 1 claim was inaccurate); post-check **Deferred** | Version *and* source required; failed scans and duplicate IDs rejected |
+| NS-14 | Failed/running uninstaller triggers leftover cleanup | Medium | **Fixed** | Uninstaller started suspended inside a job object; waits for every descendant; process-list failure counts as running |
+| NS-15 | Failed operations shown as successful | Medium | **Fixed** | Driver result judged against the requested count; skipped cleanup categories reported |
+| NS-16 | Keyboard/confirmation behavior invites accidents | Medium | **Fixed**; Narrator/DPI **Need verification** | One dialog at a time (NEW-11); undo bound to the entry's current command |
+| NS-17 | v1.0.0 Drivers scan crashes | Medium | **Fixed** (since 1.0.1); outreach needed | — |
+| NS-18 | Provenance and binary notices incomplete | Medium | **Fixed** (notices, generated in CI tests too); provenance **Needs verification** | — |
+| NS-19 | Local build can checksum a stale exe | Low | **Fixed** | — |
 
 ## Details
 
@@ -331,3 +334,43 @@ and runs `tools/check_release.py` (exe exists, is newer than this build's start,
 resource matches the source) before writing any checksum. CI does the same.
 
 **Tests.** `ReleasePipelineTest.test_local_build_cannot_checksum_a_stale_exe`, `test_release_gate`.
+
+## Round 2: response to the re-audit of `cd893e7`
+
+Every new finding was checked against the code before fixing. All were valid. Severity notes
+are where my reading differed.
+
+| ID | Re-audit finding | My assessment | Status | Change |
+|---|---|---|---|---|
+| Migration blocker | PyInstaller reuses the old build's extracted files when the updater starts the new exe at the same path | **Valid, most serious item.** PyInstaller 6.10+ treats such a process as a worker unless the archive path changed, so 1.0.5 would run with 1.0.4's UI, rules and DLLs, which vanish when 1.0.4 exits | **Fixed** in 1.0.5; packaged migration **Needs verification** | Builds ship `BUILD_VERSION`; 1.0.5 notices it started inside another build's files and restarts once with `PYINSTALLER_RESET_ENVIRONMENT=1`. Every self-launch (update, rollback, restart as admin) now resets the environment |
+| NEW-01 | Quarantine restore/purge trust the manifest | Valid; needs a tampered/corrupt manifest, so Medium in practice, but cheap to close | **Fixed** | Record id must name its own slot, stored item must sit directly in it and match the identity recorded at move-in; restore destination must belong to that quarantine (profile vs machine), not protected, no link on the way; machine quarantine trust checked on every restore/purge; moves done through a handle |
+| NEW-02 | Health check can discard the last working copy | Valid (High): a build missing its rules still called `app_ready` | **Fixed** | UI acknowledges only if overview *and* rules loaded; acknowledgement written atomically *before* `.old` is removed, and a failed write keeps it |
+| NEW-03 | Rollback protocol can lose a completed swap; cross-account elevation | Valid (High) | **Fixed** | Transaction recorded before the swap; relaunch failure rolls back on the spot; acknowledgement must carry the transaction id and come from the launched process; self-update refused while elevated (no cross-account relaunch); change lock held until the window closes |
+| NEW-04 | Draft check and `--clobber` upload race | Valid; harmless once immutability is on, but removed anyway | **Fixed** | CI only creates a new draft; an existing release (draft or not) makes it fail without uploading |
+| NEW-05 | A quarantined folder with a junction strands driver backups | Valid (High) | **Fixed** | Trust is checked per area (root, driver backups, quarantine); payload junctions don't matter; our own folder with loosened permissions is refused, never moved aside (only a folder that isn't ours is) |
+| NEW-06 | Driver dialog hides same-name devices | Valid (High), cheap | **Fixed** | Every affected instance listed with an instance label when names repeat; device set and driver versions re-checked after the restore point and backups, right before installing |
+| NEW-07 | Known mandatory update stays unavailable after reconnecting | Valid | **Fixed** | Persistent banner with **Check again** (real refresh); backend retries a failed check after a minute |
+| NEW-08 | Registry targets and concurrent file writers escape the plan | Valid | **Fixed** | Registry findings carry a content fingerprint compared before deletion; file delete handle no longer allows write sharing |
+| NEW-09 | Recycle Bin totals aren't proof of contents | Valid; Low (needs a same-size swap while the dialog is open) | **Mitigated** | Wording now says it empties what's in the bin at that moment; count/size change still refuses. Per-item deletion isn't reliably available |
+| NEW-10 | Signing tool doesn't enforce provenance | Valid | **Fixed** | `--expect-sha256` mandatory; exe's embedded version must equal `--version`; `gh attestation verify` pinned to this repo's `build.yml`, the tag, and GitHub-hosted runners; all checked before the key is opened |
+| NEW-11 | Two dialogs compete for focus | Valid; Low | **Fixed** | Dialogs are queued; only one is ever open |
+
+Gaps the re-audit noted inside the NS rows, also fixed: shortcut identity (NS-05), task arguments
+and working folder compared, not just the program (NS-05), Startup records written before every
+toggle and undo bound to the entry's current command (NS-06/NS-16), unreadable services and
+services that stop right after starting are never counted as restored (NS-06), fresh enumeration
+for restores (NS-08), descendant ACLs and legacy backups without a side record (NS-09),
+uninstall helpers tracked by job object rather than names (NS-14), process-list failure treated
+as "still running" (NS-14), partial driver results judged against the requested count (NS-15),
+skipped cleanup categories reported (NS-15).
+
+**Still open, by design:** the session-scoped single-instance lock (a second signed-in user can run
+their own copy; per-user state is separate, machine changes are serialized only within a
+session); the microsecond rename window in NS-10; compatible-ID scope (NS-07); Narrator/DPI;
+the exact packaged 1.0.4→1.0.5 migration. All are in VM-TESTING.md.
+
+**Tests added in round 2:** `tests/test_updater.py` (`HealthAndRollbackTest`, `TransactionTest`,
+`BundleMismatchTest`) and `tests/test_remediation.py` (`QuarantineTrustTest`, `AreaTrustTest`,
+`DriverRound2Test`, `CleanupRound2Test`, `StartupRound2Test`, `UninstallRound2Test`,
+`WingetRound2Test`, `UpdateUiRound2Test`, plus the stricter signing round trip and
+`test_notices_are_actually_generated_from_the_installed_packages`).

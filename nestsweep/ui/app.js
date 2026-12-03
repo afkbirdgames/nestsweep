@@ -112,8 +112,15 @@
   // Every dialog opens with the focus on Cancel (or the only button), so pressing Enter twice, or
   // Enter by habit, never confirms a change. Tab stays inside the dialog, and the focus goes back
   // where it was when the dialog closes.
-  let modalSeq = 0;
-  function modal({ title, body, confirm = "Continue", cancel = "Cancel", danger = false, wide = false, left = "" }) {
+  // Only one dialog is ever open: a second one (e.g. the update prompt arriving while a
+  // confirmation is open) waits its turn, so two focus traps never compete.
+  let modalSeq = 0, modalQueue = Promise.resolve();
+  function modal(opts) {
+    const run = modalQueue.then(() => openModal(opts));
+    modalQueue = run.then(() => undefined, () => undefined);
+    return run;
+  }
+  function openModal({ title, body, confirm = "Continue", cancel = "Cancel", danger = false, wide = false, left = "" }) {
     return new Promise((resolve) => {
       const before = document.activeElement;
       const hid = `modalTitle${++modalSeq}`;
@@ -431,7 +438,7 @@
               <div style="margin-top:4px;color:var(--muted)">${blockers.map(([id]) => esc(ruleName[id] || id)).join(", ")}</div></div></div>` : ""}
             <div class="panel mini">
               <h3>Recycle Bin</h3>
-              <p class="dim" style="margin:4px 0 10px;font-size:12.5px">Never part of a cleanup. Emptying it is permanent, so it has its own button.</p>
+              <p class="dim" style="margin:4px 0 10px;font-size:12.5px">Never part of a cleanup. Emptying it deletes everything in it for good, so it has its own button.</p>
               <div class="btns"><button class="btn sm" data-act="rb-empty">${I.trash}Empty Recycle Bin…</button></div>
             </div>
             <div class="note plain">${I.info}<div>Clean removes only the files your last analysis measured, each checked again right before it's removed. Files that changed or appeared since, or that are in use, are left alone. Registry entries are backed up first.</div></div>
@@ -477,8 +484,9 @@
     }
     S.cc.result = null;
     const extra = [st.skipped_in_use ? `${st.skipped_in_use} in use and skipped` : "", st.changed ? `${st.changed} changed since the analysis and left alone` : "",
+      (st.skipped_rules || []).length ? `skipped ${(st.skipped_rules || []).map((i) => names[i] || i).join(", ")} because an app was running` : "",
       st.errors ? plural(st.errors, "error") : ""].filter(Boolean).join(", ");
-    toast(st.errors ? "err" : "ok", `Cleared ${size(st.bytes)}`, `${plural(st.files, "file")} removed${extra ? ", " + extra : ""}.`);
+    toast(st.errors || (st.skipped_rules || []).length ? "err" : "ok", `Cleared ${size(st.bytes)}`, `${plural(st.files, "file")} removed${extra ? ", " + extra : ""}.`);
     setStatus(`Cleaned ${size(st.bytes)}.`);
     await refreshOverview();
   }
@@ -488,8 +496,8 @@
     if (!rb.items) { toast("ok", "The Recycle Bin is already empty", ""); return; }
     const ok = await modal({
       title: "Permanently empty the Recycle Bin?", danger: true, confirm: "Empty it permanently", cancel: "Keep everything",
-      body: `<p><b style="color:var(--text)">${plural(rb.items, "item")}</b> (${size(rb.bytes)}) will be deleted for good. Nothing in the Recycle Bin can be restored after this.</p>
-        <p>Open the Recycle Bin on your desktop first if there's anything you might still want.</p>`,
+      body: `<p>The Recycle Bin holds <b style="color:var(--text)">${plural(rb.items, "item")}</b> (${size(rb.bytes)}). Emptying it deletes everything in it at that moment, for good.</p>
+        <p>Open the Recycle Bin on your desktop first if there's anything you might still want. If the number of items or their size changes before you confirm, nothing is emptied.</p>`,
     });
     if (!ok) return;
     const r = await work("cleanup", "Emptying the Recycle Bin", () => call("rb_empty", rb.items, rb.bytes));
@@ -806,7 +814,11 @@
     const picks = S.du.items.filter((d) => S.du.picked.has(d.id) && d.update);
     const scrim = await modal({
       title: `Update ${plural(picks.length, "driver")}?`, confirm: "Update drivers",
-      body: `${listHtml(picks.map((d) => `${d.name} (${d.update.date})${d.affected && d.affected.length > 1 ? `, also installs on: ${d.affected.filter((n) => n !== d.name).join(", ")}` : ""}`))}
+      body: `${picks.map((d) => {
+          const all = d.affected && d.affected.length ? d.affected : [{ id: d.id, name: d.name, label: "" }];
+          return `<p style="margin-bottom:4px"><b style="color:var(--text)">${esc(d.update.title || d.name)}</b> (${esc(d.update.date)}) installs on ${plural(all.length, "device")}:</p>
+            <ul>${all.map((a) => `<li>${esc(a.name)}${a.label ? ` <span class="dim">(${esc(a.label)})</span>` : ""}</li>`).join("")}</ul>`;
+        }).join("")}
         <p>First a System Restore point is created and checked. Then every device each driver will install on is backed up so you can restore it from here; if any of them can't be backed up, that driver isn't installed. Built-in Windows drivers are only updated when the restore point was made.</p>`,
     });
     if (!scrim) return;
@@ -829,8 +841,9 @@
     const ok = res.results.filter((r) => r.Found && r.ResultCode === 2).length;
     const failed = res.results.filter((r) => !(r.Found && r.ResultCode === 2)).map((r) => `${r.Title || r.Id}: ${r.Found ? `Windows reported error 0x${(Number(r.HResult) >>> 0).toString(16).toUpperCase()}` : "no longer offered by Windows Update"}`);
     const notes = [res.results.some((r) => r.RebootRequired) ? "Restart your PC to finish." : "", ...failed, ...res.skipped].filter(Boolean);
-    const allGood = res.results.length > 0 && ok === res.results.length && !res.skipped.length;
-    toast(allGood ? "ok" : "err", res.results.length ? `${ok} of ${res.results.length} driver updates installed` : "No drivers were installed", notes.join(" "));
+    const asked = res.requested || 0;
+    const allGood = asked > 0 && ok === asked && !res.skipped.length;
+    toast(allGood ? "ok" : "err", asked ? `${ok} of ${asked} driver updates installed` : "No drivers were installed", notes.join(" "));
     duScan();
   }
   async function duBackup() {
@@ -896,10 +909,18 @@
 
   function renderUpdateBar() {
     const u = S.update;
+    if (u && u.required && !u.available) {
+      // A required safety update is known but can't be downloaded right now: say so, keep it
+      // visible, and let the user try again without restarting.
+      $("#updateBar").innerHTML = `<div class="update-bar required">${I.updates}<span><b>A required safety update${u.latest ? ` (${esc(u.latest)})` : ""} couldn't be downloaded.</b>
+        Changes are locked; scans and undo still work.</span>
+        <button class="btn sm primary" data-update-check ${S.busy.update ? "disabled" : ""}>${S.busy.update ? "Checking…" : "Check again"}</button></div>`;
+      return;
+    }
     $("#updateBar").innerHTML = u && u.available ? `<div class="update-bar ${u.required ? "required" : ""}">
         ${I.updates}<span><b>Nestsweep ${esc(u.latest)} is ${u.required ? "required" : "available"}.</b>
-        ${u.required ? "Tools are locked until you update." : ""}</span>
-        <button class="btn sm ${u.required ? "primary" : ""}" data-update ${S.busy.update ? "disabled" : ""}>${S.busy.update ? "Updating…" : "Update now"}</button></div>` : "";
+        ${u.required ? "Changes are locked until you update." : ""}${S.info.admin ? " Open Nestsweep normally (not as administrator) to install it." : ""}</span>
+        <button class="btn sm ${u.required ? "primary" : ""}" data-update ${S.busy.update || S.info.admin ? "disabled" : ""}>${S.busy.update ? "Updating…" : "Update now"}</button></div>` : "";
   }
 
   function rerender() {
@@ -953,6 +974,14 @@
     const el = (sel) => t.closest(sel);
     let x;
     if ((x = el("[data-elevate]"))) { e.preventDefault(); return elevate(); }
+    if ((x = el("[data-update-check]"))) {
+      e.preventDefault();
+      try { S.update = await work("update", "Checking for the update", () => call("update_status", true)); } catch (err) { return; }
+      rerender();
+      if (S.update.available) showUpdate();
+      else toast("err", "Still can't reach the update", S.update.error || "Check your internet connection and try again.");
+      return;
+    }
     if ((x = el("[data-update]"))) { e.preventDefault(); return showUpdate(); }
     if ((x = el("[data-act]"))) {
       e.preventDefault();
@@ -1016,9 +1045,13 @@
     try { S.info = await call("app_info"); } catch (e) { /* keep defaults */ }
     go(location.hash.slice(1) || "overview");
     checkForUpdate();
-    await Promise.allSettled([refreshOverview(), loadRules().then(rerender)]);
+    const started = await Promise.allSettled([call("overview").then((o) => { S.ov = o; }), loadRules()]);
+    rerender();
     // Fully started: tells Python this version works, so the previous version's kept copy can go.
-    try { await call("app_ready"); } catch (e) { /* best effort */ }
+    // If the overview or the cleaning rules didn't load, this build isn't healthy: say nothing,
+    // and after an update the previous version is put back.
+    if (started.every((r) => r.status === "fulfilled")) { try { await call("app_ready"); } catch (e) { /* ignore */ } }
+    else toast("err", "Nestsweep didn't start properly", "Some of its data couldn't be loaded. Close it and open it again.");
     if (S.info.update_failed) toast("err", `Nestsweep ${S.info.update_failed.version} didn't start`, "The previous version was put back. Try the update again later, or download it from GitHub.");
     if (S.info.other_user) toast("err", "Running as a different account", "Windows asked for another administrator's password, so changes to startup apps and temporary files apply to that account, not yours.");
   }
@@ -1040,7 +1073,7 @@
 
   let updateOpen = false;
   async function showUpdate(refresh) {
-    if (refresh === true) { try { S.update = await call("update_status"); } catch (e) { /* keep */ } }
+    if (refresh === true) { try { S.update = await call("update_status", true); } catch (e) { /* keep */ } rerender(); }
     const u = S.update;
     if (!u || updateOpen) return;
     if (u.required && !u.available) {
@@ -1061,12 +1094,16 @@
         ? "This update is required: Nestsweep's tools stay locked until it's installed, in case it fixes something that could harm your PC. Scans and undo (waking programs, restoring driver backups, putting removed leftovers back) still work."
         : "This update is optional."}</p>${notes}
         <p style="font-size:12.5px">The download is checked against Nestsweep's release signature before it replaces this copy. Nestsweep restarts when it's done, and puts this version back if the new one doesn't start.</p>`,
-      confirm: u.can_install ? "Update now" : "Open download page",
+      confirm: u.can_install && !S.info.admin ? "Update now" : "Open download page",
       cancel: "Not now",
     });
     updateOpen = false;
     if (!scrim) return;
-    if (!u.can_install) { try { await call("open_url", u.page); } catch (e) { /* ignore */ } return; }
+    if (!u.can_install || S.info.admin) {
+      if (S.info.admin) toast("err", "Open Nestsweep normally to update", "Nestsweep only updates itself when it isn't running as administrator. Close it and open it again normally.");
+      else { try { await call("open_url", u.page); } catch (e) { /* ignore */ } }
+      return;
+    }
     try {
       await work("update", "Updating Nestsweep", () => call("update_install"), true);
       setStatus("Restarting with the new version…");

@@ -9,6 +9,13 @@ _notices = Path("generated/THIRD_PARTY_LICENSES.txt")
 if not _notices.is_file():
     raise SystemExit("generated/THIRD_PARTY_LICENSES.txt is missing: run python tools/gen_notices.py first")
 datas += [("LICENSE", "nestsweep"), ("THIRD_PARTY_NOTICES.md", "nestsweep"), (str(_notices), "nestsweep")]
+# BUILD_VERSION lets the exe notice it was started inside another build's extracted files (see
+# nestsweep/__main__.py) and restart itself with a fresh extraction.
+import re as _re
+_ver = _re.search(r'__version__ = "([^"]+)"', Path("nestsweep/__init__.py").read_text(encoding="utf-8")).group(1)
+Path("generated").mkdir(exist_ok=True)
+Path("generated/BUILD_VERSION").write_text(_ver, encoding="utf-8")
+datas += [("generated/BUILD_VERSION", "nestsweep")]
 for f in ui.rglob("*"):
     if f.is_file() and "dev" not in f.relative_to(ui).parts:        # dev/mock.js is for browser previews only
         datas.append((str(f), str(Path("nestsweep") / f.parent.relative_to("nestsweep"))))

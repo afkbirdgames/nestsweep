@@ -127,8 +127,11 @@ class _Win32:
     def open(self, path: str, is_dir: bool):
         """The item itself, not whatever a junction or link at the end of the path points to."""
         flags = self.OPEN_REPARSE_POINT | (self.BACKUP_SEMANTICS if is_dir else 0)
-        return self._open(path, self.DELETE | self.FILE_READ_ATTRIBUTES,
-                          self.SHARE_READ | self.SHARE_WRITE | self.SHARE_DELETE, flags)
+        # No write sharing for files: a program that has the file open for writing makes this fail
+        # (counted as "in use"), and nobody can start writing between the final identity check and
+        # the delete. Folders allow it, since files inside them being written doesn't matter here.
+        share = self.SHARE_READ | self.SHARE_DELETE | (self.SHARE_WRITE if is_dir else 0)
+        return self._open(path, self.DELETE | self.FILE_READ_ATTRIBUTES, share, flags)
 
     def open_meta(self, path: str, is_dir: bool):
         """Read-only handle for recording what a scanned item is (no delete access asked for)."""
@@ -190,6 +193,22 @@ class _Win32:
 
     def close(self, h) -> None:
         self._close(h)
+
+    def open_for_move(self, path: str, is_dir: bool):
+        """DELETE access to the item itself; others may read and write but not rename or delete
+        it while the handle is open."""
+        flags = self.OPEN_REPARSE_POINT | (self.BACKUP_SEMANTICS if is_dir else 0)
+        return self._open(path, self.DELETE | self.FILE_READ_ATTRIBUTES, self.SHARE_READ | self.SHARE_WRITE, flags)
+
+    def rename(self, h, new_path: str) -> None:
+        """Rename the opened object (FileRenameInfo), never replacing anything at the target."""
+        import struct
+        name = new_path.encode("utf-16-le")
+        # FILE_RENAME_INFO (x64): DWORD Flags, 4 bytes padding, HANDLE RootDirectory, DWORD FileNameLength, WCHAR[]
+        data = struct.pack("<I4xQI", 0, 0, len(name)) + name + b"\0\0"
+        buf = ctypes.create_string_buffer(data, len(data))
+        if not self._set(h, 3, buf, len(data)):          # FileRenameInfo = 3
+            self._fail()
 
 
 _WIN32 = None
@@ -270,6 +289,9 @@ def file_identity(path: str, is_dir: bool = False) -> tuple[int, int, int, int]:
     """What a scanned item *is*: (volume serial, file index, size, last-write time), read from a
     handle to the item itself (never through a junction at the end of the path). Cleanup records
     this in its plan and delete_inside checks it again, so only the approved objects are deleted."""
+    if os.name != "nt":                   # development and tests off Windows
+        st = os.lstat(path)
+        return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
     w = _win32()
     h = w.open_meta(_win_path(path), is_dir)
     try:
@@ -285,6 +307,33 @@ def same_identity(expected, got, is_dir: bool) -> bool:
         return False
     expected, got = tuple(expected), tuple(got)
     return expected[:2] == got[:2] if is_dir else expected == got
+
+
+def move_by_handle(path: str, dest: str, expect=None, is_dir: bool = False) -> None:
+    """Move one item to `dest` (same drive) through a handle to the item itself: it is checked to
+    be a plain file/folder and, with `expect`, the very object that was reviewed, and the rename
+    is done on that same handle, so nothing can be swapped in between the check and the move."""
+    if os.name != "nt":                   # development and tests off Windows
+        if is_reparse(path) or (expect is not None and not same_identity(expect, file_identity(path, is_dir), is_dir)):
+            raise ChangedSinceScan(f"{path} changed since it was reviewed, so it was left alone")
+        if os.path.lexists(dest):
+            raise FileExistsError(dest)
+        os.rename(path, dest)
+        return
+    w = _win32()
+    h = w.open_for_move(_win_path(path), is_dir)
+    try:
+        attrs = w.attributes(h)
+        if attrs & FILE_ATTRIBUTE_REPARSE_POINT or bool(attrs & FILE_ATTRIBUTE_DIRECTORY) != is_dir:
+            raise ChangedSinceScan(f"{path} is a link or changed type, so it was left alone")
+        if expect is not None and not same_identity(expect, w.identity(h), is_dir):
+            raise ChangedSinceScan(f"{path} changed since it was reviewed, so it was left alone")
+        target = os.path.abspath(dest)
+        if re.match(r"^[A-Za-z]:\\", target):
+            target = "\\??\\" + target       # FileRenameInfo takes an NT path for a fully qualified name
+        w.rename(h, target)
+    finally:
+        w.close(h)
 
 
 def delete_inside(path: str, base_id: str, is_dir: bool = False, may_be_base: bool = False,
@@ -618,36 +667,76 @@ def _acl_facts(path: str) -> dict:
     return {"owner": d.get("Owner", ""), "writers": [bad] if isinstance(bad, str) else list(bad)}
 
 
-def machine_root_trusted() -> bool:
-    """%ProgramData%\\Nestsweep is trusted only if it is a plain folder, owned by administrators
-    or SYSTEM, writable by nobody else (checked from its actual permissions, not assumed), and has
-    no junctions or links anywhere inside. Elevated restores and quarantine use it."""
-    root = machine_root()
-    if not root.is_dir() or is_reparse(str(root)):
-        return False
+def admin_only(path: str) -> bool:
+    """Owned by administrators or SYSTEM and writable by nobody else (from its real permissions)."""
     try:
-        facts = _acl_facts(str(root))
+        facts = _acl_facts(path)
     except Exception:
         return False
-    if facts["owner"] not in ADMIN_SIDS or facts["writers"]:
-        return False
-    for r, ds, fs in os.walk(root):
+    return facts["owner"] in ADMIN_SIDS and not facts["writers"]
+
+
+def machine_root_trusted() -> bool:
+    """%ProgramData%\\Nestsweep itself: a plain folder, administrators-only. What lives inside is
+    checked by the area that uses it (driver_area_trusted, quarantine_area_trusted), so a
+    quarantined program folder that happens to contain a junction can't make driver backups
+    untrusted, and vice versa."""
+    root = machine_root()
+    return root.is_dir() and not is_reparse(str(root)) and admin_only(str(root))
+
+
+def _plain_tree(top) -> bool:
+    for r, ds, fs in os.walk(top):
         if any(is_reparse(os.path.join(r, n)) for n in ds + fs):
             return False
     return True
 
 
+def driver_area_trusted() -> bool:
+    """Driver backups and their staging folder: administrators-only, no junctions or links
+    anywhere inside. Checked before every backup and every restore."""
+    if not machine_root_trusted():
+        return False
+    for name in ("DriverBackups", "staging"):
+        d = machine_root() / name
+        if d.exists() and (is_reparse(str(d)) or not admin_only(str(d)) or not _plain_tree(d)):
+            return False
+    return True
+
+
+def quarantine_area_trusted() -> bool:
+    """The machine quarantine folder and its manifest: administrators-only. Quarantined program
+    folders inside it are payload and may legitimately contain junctions."""
+    if not machine_root_trusted():
+        return False
+    q = machine_root() / "Quarantine"
+    if q.exists() and (is_reparse(str(q)) or not admin_only(str(q))):
+        return False
+    m = q / "manifest.json"
+    return not m.exists() or (not is_reparse(str(m)) and admin_only(str(m)))
+
+
 def secure_machine_root():
-    """Create or verify the admin-only folder. Any user can pre-create folders under ProgramData,
-    so an existing one that isn't trusted is moved aside (never used, never deleted) and a fresh
-    one is made with only Administrators and SYSTEM allowed."""
+    """Create or verify %ProgramData%\\Nestsweep. Any user can pre-create folders under
+    ProgramData, so a folder that isn't ours (not owned by administrators, or a junction) is moved
+    aside (never used, never deleted) and a fresh one made. A folder that *is* ours but whose
+    permissions were loosened is not moved: that would hide earlier driver backups and
+    quarantined items. Nothing is done with it until its permissions are fixed."""
     import time
     from . import common
     if not common.is_admin():
         raise PermissionError("This needs administrator rights.")
     root = machine_root()
-    if root.exists() and not machine_root_trusted():
-        root.rename(root.with_name(f"{root.name}.untrusted-{time.strftime('%Y%m%d-%H%M%S')}"))
+    if root.exists():
+        try:
+            owner = _acl_facts(str(root))["owner"]
+        except Exception:
+            owner = ""
+        if is_reparse(str(root)) or owner not in ADMIN_SIDS:
+            root.rename(root.with_name(f"{root.name}.untrusted-{time.strftime('%Y%m%d-%H%M%S')}"))
+        elif not machine_root_trusted():
+            raise PermissionError(f"{root} can be changed by non-administrators, so Nestsweep won't use it. "
+                                  "Its backups were left as they are.")
     if not root.exists():
         root.mkdir(parents=True)
         common.run(["icacls", str(root), "/setowner", "*S-1-5-32-544", "/Q"])
