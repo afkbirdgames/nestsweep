@@ -33,7 +33,7 @@ class ScanSmokeTest(unittest.TestCase):
         self.assertIsInstance(self.call("sm_scan"), list)
         self.assertIsInstance(self.call("po_scan"), list)
         self.assertIsInstance(self.call("du_scan")["devices"], list)
-        self.assertIsInstance(self.call("qu_list"), list)
+        self.assertIsInstance(self.call("qu_list")["items"], list)
         self.assertIn("items", self.call("rb_info"))
         self.assertIn("items", self.call("su_scan", True))
 
