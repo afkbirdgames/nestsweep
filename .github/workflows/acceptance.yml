@@ -50,13 +50,16 @@ jobs:
           python -m pip freeze
       - name: A1 runs 1 (standard user) and 2 (standard user, Developer Mode)
         shell: pwsh
-        run: ./tooling/acceptance/guest/Invoke-A1.ps1 -Repo candidate -OutDir out
+        run: ./tooling/acceptance/guest/Invoke-A1.ps1 -Repo candidate -OutDir out -ExpectedCandidate $env:CANDIDATE_SHA
       - name: Identities, skips and failure details (into the log)
         if: always()
         shell: pwsh
         run: |
           foreach ($n in 1, 2) {
-            "===== run $n identity"; Get-Content "out/run$n-identity.txt" -ErrorAction SilentlyContinue | Select-Object -First 3
+            "===== run $n identity, exit code, inventory"
+            Get-Content "out/run$n-identity.txt" -ErrorAction SilentlyContinue | Select-String "^[A-Z_]+="
+            Get-Content "out/run$n.exit" -ErrorAction SilentlyContinue
+            Get-Content "out/run$n-inventory.log" -ErrorAction SilentlyContinue
             "===== run $n skips"; Select-String -Path "out/run$n.log" -Pattern "\.\.\. skipped|^skipped" -ErrorAction SilentlyContinue | ForEach-Object { $_.Line }
             "===== run $n failures"
             $text = Get-Content "out/run$n.log" -Raw -ErrorAction SilentlyContinue
@@ -66,11 +69,10 @@ jobs:
       - name: Grade A1
         shell: pwsh
         run: |
-          python tooling/acceptance/a1_grade.py --run1 out/run1.log --run1-identity out/run1-identity.txt `
-            --run2 out/run2.log --run2-identity out/run2-identity.txt --markdown $env:GITHUB_STEP_SUMMARY
-      - name: Grader self-test
+          python tooling/acceptance/a1_grade.py --dir out --markdown $env:GITHUB_STEP_SUMMARY
+      - name: Grader and state.py regression tests
         if: always()
-        run: python -m unittest tooling/acceptance/test_a1_grade.py
+        run: python -m unittest tooling/acceptance/test_a1_grade.py tooling/acceptance/test_state.py
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
@@ -106,14 +108,22 @@ jobs:
           "BUILD_START=$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())" >> $env:GITHUB_ENV
           python -m PyInstaller --noconfirm --clean nestsweep.spec
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Release gate (non-tag mode; the PUBLIC_KEYS check is expected to fail until the key exists)
+      - name: Release gate (non-tag must pass; --tag must fail for exactly one reason, the missing production key)
         shell: pwsh
         run: |
-          python tools/check_release.py --exe dist/Nestsweep.exe --since $env:BUILD_START
-          "check_release (no tag) exit code: $LASTEXITCODE" >> $env:GITHUB_STEP_SUMMARY
-          python tools/check_release.py --tag v1.0.5 --exe dist/Nestsweep.exe --since $env:BUILD_START
-          "check_release --tag v1.0.5 exit code: $LASTEXITCODE (expected non-zero: no production key yet)" >> $env:GITHUB_STEP_SUMMARY
-          exit 0
+          $out = python tools/check_release.py --exe dist/Nestsweep.exe --since $env:BUILD_START 2>&1
+          $code = $LASTEXITCODE
+          "check_release (no tag): exit $code $($out -join ' | ')" >> $env:GITHUB_STEP_SUMMARY
+          if ($code -ne 0) { throw "the non-tag release gate failed: $($out -join ' | ')" }
+          $out = @(python tools/check_release.py --tag v1.0.5 --exe dist/Nestsweep.exe --since $env:BUILD_START 2>&1 |
+                   ForEach-Object { "$_".Trim() } | Where-Object { $_ })
+          $code = $LASTEXITCODE
+          $expected = "RELEASE GATE: updater.PUBLIC_KEYS is empty: run tools/release_sign.py keygen and paste the key"
+          "check_release --tag v1.0.5: exit $code $($out -join ' | ')" >> $env:GITHUB_STEP_SUMMARY
+          if ($code -ne 1 -or $out.Count -ne 1 -or $out[0] -ne $expected) {
+            throw "the tag gate must fail only for the missing production key; got exit $code with: $($out -join ' | ')"
+          }
+          "Tag gate: only the expected missing-key problem." >> $env:GITHUB_STEP_SUMMARY
       - name: Checksum
         shell: pwsh
         run: |
@@ -189,7 +199,23 @@ jobs:
           $want = "Use-NsLab","Save-NsLabSnapshot","Restore-NsLabSnapshot","Invoke-NsLabHardReset","Invoke-NsLabGuest","Get-NsLabState","Invoke-NsLabA1"
           $have = (Get-Command -Module NestsweepLab).Name
           $missing = $want | Where-Object { $have -notcontains $_ }; if ($missing) { throw "missing: $missing" }
-          try { Use-NsLab "Win11" } catch { if ("$_" -notmatch "NsLab-") { throw "name guard didn't fire: $_" } }
+          $refused = { param($sb, $why) try { & $sb; throw "NOT REFUSED" } catch { if ("$_" -notmatch $why) { throw "expected a refusal ($why), got: $_" } } }
+          & $refused { Use-NsLab "Win11" } "NsLab-"
+          & $refused { Use-NsLab "NsLab-Win11" -LabRoot "C:\elsewhere" } "named NestsweepLab"
+          & $refused { Use-NsLab "NsLab-Win11" -LabRoot "$env:RUNNER_TEMP\NestsweepLab" } "No lab record"
+          "lab module guards OK"
+      - name: Guest lab guard (GitHub-hosted runner allowed; anything else refused)
+        shell: pwsh
+        run: |
+          . ./acceptance/guest/NsLabGuard.ps1
+          "allowed here as: $(Assert-NsLabMachine)"
+          $saved = $env:RUNNER_ENVIRONMENT
+          $env:RUNNER_ENVIRONMENT = "self-hosted"
+          try { Assert-NsLabMachine; throw "NOT REFUSED" } catch { if ("$_" -notmatch "Refusing to run") { throw "unexpected: $_" } }
+          $env:RUNNER_ENVIRONMENT = $saved
+          $u = "12345678-9abc-def0-1234-56789abcdef0"
+          if ((Get-NsLabSmbiosUuidForms $u) -notcontains "78563412-bc9a-f0de-1234-56789abcdef0") { throw "UUID byte-order form wrong" }
+          "guard refuses a non-lab machine"
       - name: Leftover fixture installs and removes (user scope)
         shell: pwsh
         run: |
@@ -206,21 +232,86 @@ jobs:
           ./acceptance/guest/New-LeftoverFixture.ps1 -Scope User -Remove
           if ((Test-Path $dir) -or (Test-Path $lnk)) { throw "-Remove left something behind" }
           "fixture OK"
-      - name: state.py snapshot and checks on Windows
+      - name: state.py snapshot and checks on Windows (and refusals for missing evidence)
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force t | Out-Null
           Set-Content t/Nestsweep.exe "x"
-          python acceptance/state.py snapshot --folder t | Set-Content -Encoding utf8 s.json
+          python acceptance/state.py snapshot --folder t --out s.json
           python acceptance/state.py check s.json --exe-sha (Get-FileHash t/Nestsweep.exe -Algorithm SHA256).Hash.ToLower() --no-old --no-failed --no-downloads
           if ($LASTEXITCODE) { exit 1 }
-          python acceptance/state.py same s.json s.json --part files --part machine_acl
+          python acceptance/state.py same s.json s.json --part files
           if ($LASTEXITCODE) { exit 1 }
-      - name: G9 helper lists without stopping anything
+          python acceptance/state.py check s.json --no-pending                 # no state.db here: must FAIL
+          if ($LASTEXITCODE -ne 1) { throw "a missing state.db passed --no-pending" }
+          python acceptance/state.py same s.json s.json --part machine_acl     # nothing captured: must FAIL
+          if ($LASTEXITCODE -ne 1) { throw "an uncaptured ACL passed 'same'" }
+          "state.py OK"
+      - name: G9 helper refuses when no update is in progress
         shell: pwsh
-        run: ./acceptance/guest/Stop-Watcher.ps1 -List
-      - name: Grader self-test and Python lint
         run: |
-          python -m unittest acceptance/test_a1_grade.py
+          ./acceptance/guest/Stop-Watcher.ps1 -InstallFolder t -EvidenceFile g9.txt -Python (Get-Command python).Source -WaitSeconds 3
+          if ($LASTEXITCODE -ne 1) { throw "Stop-Watcher didn't fail without an active update" }
+          Get-Content g9.txt
+          exit 0
+      - name: Grader and state.py regression tests, Python lint
+        run: |
+          python -m unittest acceptance/test_a1_grade.py acceptance/test_state.py
           python -m pip install pyflakes==3.2.0
           python -m pyflakes acceptance
+
+  fixtures:
+    name: Test-feed fixture ${{ matrix.variant }} built by the feed's own workflow
+    # What Publish-TestRelease.ps1 pushes to the test feed, built here the way the feed's build.yml
+    # builds it on a tag (its run steps, in order: tests on the unbroken product, then the fixture,
+    # then PyInstaller and the tag release gate). The key is a throwaway generated in this job, so
+    # nothing built here can be signed for the feed (sign_test_release.py requires the pinned key).
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [good, E1, E2, E3a, E3b]
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          path: tooling
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ env.CANDIDATE_SHA }}
+          path: feed
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.11.9"
+      - name: Prepare the test build source (as Publish-TestRelease.ps1 does on the feed)
+        shell: pwsh
+        run: |
+          python -m pip install --require-hashes --no-deps -r feed/requirements-bootstrap.lock
+          python -m pip install --require-hashes --no-build-isolation -r feed/requirements-build.lock
+          python -m pip install pyyaml==6.0.2
+          $gen = @'
+          import base64, hashlib
+          from cryptography.hazmat.primitives import serialization as s
+          from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+          raw = Ed25519PrivateKey.generate().public_key().public_bytes(s.Encoding.Raw, s.PublicFormat.Raw)
+          kid = hashlib.sha256(raw).hexdigest()[:16]
+          open("throwaway-key.txt", "w").write('PUBLIC_KEYS: dict[str, str] = {"%s": "%s"}' % (kid, base64.b64encode(raw).decode()))
+          print(kid)
+          '@
+          $kid = ($gen -split "`n" | ForEach-Object { $_ -replace '^\s{10}', '' }) -join "`n" | python -
+          "KID=$kid" >> $env:GITHUB_ENV
+          git -C feed config user.email "acceptance@invalid"; git -C feed config user.name "acceptance"
+          python tooling/acceptance/feed/make_test_build.py prepare --checkout feed --version 1.0.6 --variant ${{ matrix.variant }} `
+            --test-keys-file throwaway-key.txt --diff-out prepare.diff
+          if ($LASTEXITCODE) { exit 1 }
+          git -C feed commit -qm "TEST ONLY: v1.0.6 ${{ matrix.variant }}"
+      - name: Run the feed workflow's build job, in order, as on tag v1.0.6
+        run: python tooling/acceptance/feed/run_build_steps.py --workflow feed/.github/workflows/build.yml --job build --cwd feed --tag v1.0.6
+      - name: The packaged exe holds exactly fixture ${{ matrix.variant }}
+        shell: pwsh
+        run: |
+          $sha = (Get-FileHash feed/dist/Nestsweep.exe -Algorithm SHA256).Hash.ToLower()
+          git -C feed checkout -q -- nestsweep nestsweep.spec      # the unmodified source, for comparison
+          python tooling/acceptance/feed/verify_fixture.py --exe feed/dist/Nestsweep.exe --variant ${{ matrix.variant }} --source feed --key-id $env:KID | Tee-Object -Variable res
+          $code = $LASTEXITCODE
+          "### Fixture ${{ matrix.variant }}: $(if ($code) {'NOT PRODUCED'} else {'produced'})`nexe SHA256 $sha`n``````n$($res -join "`n")`n``````" >> $env:GITHUB_STEP_SUMMARY
+          exit $code

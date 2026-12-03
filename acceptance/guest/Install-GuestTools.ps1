@@ -25,6 +25,8 @@ param(
     [string] $Root = "C:\accept"
 )
 $ErrorActionPreference = "Stop"
+. (Join-Path $PSScriptRoot "NsLabGuard.ps1")
+$null = Assert-NsLabMachine          # lab VM or GitHub-hosted runner only
 $ProgressPreference = "SilentlyContinue"
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 foreach ($sha in $Candidate, $Tooling) { if ($sha -notmatch '^[0-9a-f]{40}$') { throw "commit ids must be full 40-character SHAs: $sha" } }

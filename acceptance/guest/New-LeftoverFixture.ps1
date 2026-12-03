@@ -18,6 +18,8 @@ param(
     [switch] $Remove
 )
 $ErrorActionPreference = "Stop"
+. (Join-Path $PSScriptRoot "NsLabGuard.ps1")
+$null = Assert-NsLabMachine          # lab VM or GitHub-hosted runner only
 $name = if ($Scope -eq "User") { "NsAccept Tool" } else { "NsAccept Machine Tool" }
 $key = if ($Scope -eq "User") { "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\NsAcceptUser" }
        else { "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\NsAcceptMachine" }

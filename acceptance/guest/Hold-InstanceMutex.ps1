@@ -26,6 +26,8 @@ param(
     [int] $Seconds = 900
 )
 $ErrorActionPreference = "Stop"
+. (Join-Path $PSScriptRoot "NsLabGuard.ps1")
+$null = Assert-NsLabMachine          # lab VM or GitHub-hosted runner only
 $name = "Local\Nestsweep.SingleInstance"
 $createdNew = $false
 $m = New-Object System.Threading.Mutex($false, $name, [ref] $createdNew)

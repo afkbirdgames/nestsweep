@@ -15,17 +15,20 @@
   Settings > General > Releases: "Enable release immutability" must stay unticked there (and ticked
   on afkbirdgames/nestsweep).
 
+  This is the one step that uses your own GitHub sign-in (creating a repository needs it). It works
+  in a new, empty temporary folder and pushes only to the feed's fixed URL. Afterwards, create the
+  repository-scoped token that Publish-TestRelease.ps1 uses (docs/LAB-SETUP.md step 6).
+
 .EXAMPLE
-  .\Initialize-TestFeed.ps1 -WorkDir D:\NestsweepLab\feed
+  .\Initialize-TestFeed.ps1
 #>
 [CmdletBinding()]
-param(
-    [string] $Feed = "afkbirdgames/nestsweep-update-test",
-    [string] $Candidate = "049d745a836683aa43a644962765544facabd9d1",
-    [Parameter(Mandatory)] [string] $WorkDir
-)
+param()
 $ErrorActionPreference = "Stop"
-if ($Feed -ieq "afkbirdgames/nestsweep") { throw "The feed must be a separate repository." }
+$Feed = "afkbirdgames/nestsweep-update-test"
+$FeedUrl = "https://github.com/$Feed.git"
+$Candidate = "049d745a836683aa43a644962765544facabd9d1"
+$WorkDir = Join-Path ([IO.Path]::GetTempPath()) ("nslab-feed-init-" + [guid]::NewGuid().ToString("N"))
 foreach ($t in "git", "gh") { if (-not (Get-Command $t -ErrorAction SilentlyContinue)) { throw "$t isn't installed (docs/LAB-SETUP.md)." } }
 
 $desc = "TEST FEED ONLY: deliberately broken Nestsweep builds for release acceptance testing. Do not download or use. Real Nestsweep: github.com/afkbirdgames/nestsweep"
@@ -34,8 +37,8 @@ $desc = "TEST FEED ONLY: deliberately broken Nestsweep builds for release accept
 if ($LASTEXITCODE -ne 0) { throw "couldn't create $Feed (does it exist already?)" }
 & gh repo edit $Feed --enable-projects=false --add-topic testing --add-topic not-for-production | Out-Null
 
-if (Test-Path $WorkDir) { throw "$WorkDir already exists; choose an empty folder." }
-& git clone --no-checkout https://github.com/afkbirdgames/nestsweep.git $WorkDir
+& git clone --quiet --no-checkout https://github.com/afkbirdgames/nestsweep.git $WorkDir
+if ($LASTEXITCODE -ne 0) { throw "couldn't clone the candidate" }
 & git -C $WorkDir checkout -B main $Candidate
 if ((& git -C $WorkDir rev-parse HEAD) -ne $Candidate) { throw "checkout isn't $Candidate" }
 
@@ -65,7 +68,9 @@ Nobody should install anything from here. The real project is https://github.com
 "@ | Set-Content -Path (Join-Path $WorkDir "TESTING-ONLY.md") -Encoding utf8
 & git -C $WorkDir add README.md TESTING-ONLY.md
 & git -C $WorkDir commit -m "Test feed: label this repository as a testing artifact (README/docs only)"
-& git -C $WorkDir remote add feed "https://github.com/$Feed.git"
-& git -C $WorkDir push feed main
-Write-Host "Feed ready: https://github.com/$Feed (labelled). Working copy: $WorkDir"
+if ($LASTEXITCODE -ne 0) { throw "couldn't commit the label" }
+& git -C $WorkDir push $FeedUrl "HEAD:refs/heads/main"
+if ($LASTEXITCODE -ne 0) { throw "couldn't push to $FeedUrl" }
+Remove-Item -Recurse -Force $WorkDir
+Write-Host "Feed ready: https://github.com/$Feed (labelled)."
 Write-Host "Check: https://github.com/$Feed/settings  > Releases: 'Enable release immutability' must be OFF here."
