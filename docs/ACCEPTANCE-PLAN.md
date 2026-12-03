@@ -23,9 +23,11 @@ Why: the first full Windows run of A1 found that `ScanSmokeTest` still expected 
 
 | Check | Windows Server 2022 | Windows Server 2025 |
 |---|---|---|
-| A1, both runs | PASS (290 ok, 1 allowed skip) | PASS (290 ok, 1 allowed skip) |
+| A1, both runs (strict grader: full 291-test inventory, exit 0, one candidate SHA) | PASS. Run 1 is a real no-link run (Developer Mode off): 284 ok, 6 link tests skipped for WinError 1314 (the run's own probe agrees), 1 by-design skip. Run 2: every link test passes | PASS, same |
 | Candidate build (lint, notices, PyInstaller, release gate; **no test step**, see the open decision below) | PASS (only the production key is reported missing, as expected) | (windows-latest) |
 | F3 probe: the helper holds the lock, checked by the candidate's own `acquire_instance_lock()` | PASS | |
+| Test-feed fixtures good, E1, E2, E3a, E3b, built by the feed's transformed `build.yml` (all steps except "Run tests", see the open decision) | PASS: each packaged exe holds exactly its fixture, the feed REPO and the test key | |
+| Tooling checks: guards refuse a non-lab machine, `state.py` refuses missing evidence, G9 refuses without an active update, regression tests | PASS | |
 
 **OPEN DECISION: `build.yml` runs the test suite elevated (blocks A2, the v1.0.5 tag build and every
 test-feed build).** GitHub's Windows runners give job steps an administrator token. Since the
@@ -323,8 +325,9 @@ exactly as written**, ideally not you. Note any step they couldn't follow.
    one added workflow step that applies the declared failure after the normal tests and before
    packaging, and a TEST ONLY draft title. Each diff is attached as evidence.
 4. **A1 in CI.** GitHub's Windows Server runners count as "a disposable Windows x64 VM" for A1, in
-   addition to the client VMs. Run 1 there now has Developer Mode explicitly off. The client VMs
-   still supply the genuine default-install run 1.
+   addition to the client VMs. With Developer Mode explicitly off, run 1 on the runners is a real
+   no-link-privilege run (WinError 1314). The client VMs add the default-install Windows 10/11
+   view.
 
 ## 10. Evidence
 
