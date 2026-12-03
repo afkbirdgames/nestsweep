@@ -411,3 +411,39 @@ commit, stale reconciliation, lock/transaction handoff, fail-closed second misma
 `tests/test_remediation.py` (`RulesHealthTest`, `QuarantineRound3Test`, `Round3MiscTest`, live
 undo, legacy rows, untracked uninstalls, per-file restore ACLs, snapshot-only registry delete,
 staged signing with a pinned commit).
+
+## Round 4: response to the review of `096d031`
+
+This review ran on real Windows (x64, build 26300), and it caught what my Linux-only testing
+couldn't: the handle-relative rename from round 3 is rejected by `SetFileInformationByHandle`
+(`ERROR_INVALID_PARAMETER`), which broke every quarantine operation. Every item below was checked
+against the code before it was fixed.
+
+| ID | Finding | Assessment | Status | Change |
+|---|---|---|---|---|
+| R3-01 | Handle-relative rename fails on Windows x64 | **Valid, blocker** (my round-3 code was untested on Windows) | **Fixed; needs a Windows run** | Back to the absolute-path rename that Codex's control and round 2 showed working on Windows. The destination folder is still held open without delete sharing for the whole move (it can't be renamed, removed or replaced, and neither can the folders above it while it is open), still checked to be that folder with no link on its path, and the result is opened afterwards and checked to be the same object in the expected place |
+| R3-02 | `_prune` removed a parent folder taken from an unchecked record | **Valid, High** | **Fixed** | The only folder pruning can remove is the slot rebuilt from the quarantine root and a valid record id, and only if it is a plain, empty folder |
+| R3-03 | One update transaction could remove another's fallback; stale cleanup could race a live watcher | **Valid, High** | **Fixed** | Commit and rollback check that their transaction is still the active one *before* any file is touched; the watcher acts on its own copy of the transaction; no second update while one is unfinished; stale cleanup requires the recorded watcher process (id and creation time) to be gone, not just elapsed time |
+| R3-04 | Two final process snapshots could disagree; Store removal misreported | **Valid** | **Fixed** | One snapshot per check decides both "running" and "unknown"; Store removal returns a tracked result and absence is still confirmed |
+| R3-05 | Interrupted purge hid the remaining item | **Valid** | **Fixed** | Purge deletes in place (no intermediate rename); a partial failure leaves the item listed for retry |
+| R3-06 | Signing staging could be left behind | **Valid, Low** | **Fixed** | `TemporaryDirectory` covers the read, write and every check |
+| R3-07 | Legacy migration left `.old` behind | **Valid, Low** | **Fixed** | With no transaction recorded, a copy that passed its self-check removes the `.old` that 1.0.2–1.0.4 left, as those versions expected |
+| R2-05 (rest) | Live check outside the lock; task changed by name later | Valid | **Fixed** | Startup toggles now read, classify, gate and change under the change lock, and `set_enabled` reads the entry once more right before writing and refuses if its command changed |
+| R2-07 (rest) | Job handle leaked if resume failed | Valid | **Fixed** | One `try/finally` from job creation onward |
+| NEW-05 (rest) | Empty owner answer treated as foreign | Valid | **Fixed** | Anything that isn't a well-formed SID is refused |
+| NEW-08 (rest) | Snapshot held names only; separate reads; read errors looked empty | Valid | **Fixed** (to a per-value window) | One read produces the snapshot (each value's name *and content digest*) and the fingerprint; each value is compared right before deletion and kept if rewritten; emptiness uses `QueryInfoKey`, which raises instead of returning empty. Remaining: a write between a value's comparison and its deletion |
+| NS-05 (rest) | Ownership and digest from two reads | Valid | **Fixed** | One PowerShell pass exports each task once; the program (for ownership) and the digest come from that same XML |
+| — | A local named `live` in `set_enabled` shadowed the new `live()` | Found by lint this round | **Fixed** | Renamed |
+
+**Not changed, as reviewed:** the staged signing copy is reopened by path inside a private
+temporary folder on the maintainer's own PC; the NS-06 check is two observations, not continuous
+monitoring; driver enumeration-to-install and compatible-ID scope remain VM items.
+
+**What this round shows:** three of the last four review rounds found Windows-only behavior (the
+PyInstaller restart, the rename, handle semantics) that tests on Linux can't reach. A real Windows
+run of the suite with the pinned build dependencies is now a release gate, along with the VM
+checklist.
+
+**Tests added in round 4:** `RenameRound4Test`, `UpdateOwnershipRound4Test`, `UninstallRound4Test`,
+`OwnerRound4Test`, registry snapshot tests with rewritten values and unreadable keys, interrupted
+purge, slot-scoped pruning, and the execution-time Startup re-check.

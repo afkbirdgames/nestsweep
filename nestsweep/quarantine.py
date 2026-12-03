@@ -113,7 +113,7 @@ def move_in(path: str, program: str, kind: str, size: int = 0, expect=None) -> d
     slot.mkdir()
     stored = slot / os.path.basename(entry["original"].rstrip("\\/"))
     entry["stored"] = str(stored)
-    entries = _prune(_load(root))
+    entries = _prune(root, _load(root))
     # Recorded, identity included, before anything moves: whatever happens next, a moved item
     # always has a record that Put back and Delete for good accept.
     _save(root, entries + [entry])
@@ -130,15 +130,21 @@ def move_in(path: str, program: str, kind: str, size: int = 0, expect=None) -> d
     return entry
 
 
-def _prune(entries: list) -> list:
-    """Drop records of moves that never happened (crash before the rename): nothing in the slot."""
+def _prune(root: Path, entries: list) -> list:
+    """Drop records of moves that never happened (crash before the rename). The only folder ever
+    removed is this record's own slot, rebuilt from the quarantine root and a valid record id
+    (never a path taken from the record), and only if it is a plain, empty folder."""
     out = []
     for e in entries:
         if isinstance(e, dict) and e.get("stored") and not os.path.lexists(str(e["stored"])):
-            try:
-                Path(str(e["stored"])).parent.rmdir()        # only if empty
-            except OSError:
-                pass
+            rid = e.get("id")
+            if isinstance(rid, str) and _ID.match(rid):
+                slot = root / rid
+                try:
+                    if slot.is_dir() and not safety.is_reparse(str(slot)) and not any(slot.iterdir()):
+                        slot.rmdir()
+                except OSError:
+                    pass
             continue
         out.append(e)
     return out
@@ -227,16 +233,14 @@ def purge(entry_id: str) -> None:
     """Delete a quarantined item for good: only this record's own slot, after checking it."""
     root, entries, e = _find(entry_id)
     stored = _checked_stored(root, e)
-    # First move the checked object (through its handle) to a fresh name inside its own slot, then
-    # delete that. Only this record's object can end up there. The quarantine folders are the
-    # user's own (per-user) or administrators-only (machine, verified above).
-    doomed = stored.parent / ("deleting-" + uuid.uuid4().hex[:8])
-    is_dir = e.get("kind") == "folder"
-    safety.move_by_handle(str(stored), str(doomed), expect=e["ident"], is_dir=is_dir)
-    if is_dir:
-        shutil.rmtree(doomed)                  # Python 3.8+ removes junctions without following them
+    # Deleted where it is, after the slot and identity checks. The quarantine folders are the
+    # user's own (per-user) or verified administrators-only (machine), so nobody else can swap the
+    # slot's contents. If deletion stops part-way (a locked file), the item stays at the same path
+    # with the same identity, still listed, so it can be retried.
+    if e.get("kind") == "folder":
+        shutil.rmtree(stored)                  # Python 3.8+ removes junctions without following them
     else:
-        doomed.unlink()
+        stored.unlink()
     try:
         stored.parent.rmdir()
     except OSError:

@@ -132,19 +132,13 @@ def sign(args) -> int:
         print("--commit must be the full commit the tag points to (git rev-parse v<version>^{commit}).", file=sys.stderr)
         return 1
     # One read. Everything below checks, and signs, this private copy, never the original path.
+    # The temporary folder is removed however this ends (missing file, full disk, a failed check).
     import tempfile
-    stage_dir = Path(tempfile.mkdtemp(prefix="nestsweep-sign-"))
-    staged = stage_dir / "Nestsweep.exe"
-    data = exe.read_bytes()
-    staged.write_bytes(data)
-    try:
+    with tempfile.TemporaryDirectory(prefix="nestsweep-sign-") as stage_dir:
+        staged = Path(stage_dir) / "Nestsweep.exe"
+        data = exe.read_bytes()
+        staged.write_bytes(data)
         return _sign_staged(args, exe, staged, data, commit, updater)
-    finally:
-        try:
-            staged.unlink()
-            stage_dir.rmdir()
-        except OSError:
-            pass
 
 
 def _sign_staged(args, exe: Path, staged: Path, data: bytes, commit: str, updater) -> int:

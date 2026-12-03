@@ -314,6 +314,11 @@ def install(info: dict, progress=None, state: State | None = None) -> str:
     if common.is_admin():
         raise PermissionError("Nestsweep updates itself only when it isn't running as administrator. Close it "
                               "and open it normally, then install the update.")
+    # One update at a time per install: a second one can't start while another is unfinished.
+    reconcile_stale(state)
+    if state.get("update_pending"):
+        raise RuntimeError("The previous update is still being finished. Restart Nestsweep in a few minutes, then "
+                           "try again.")
     if not (info.get("available") and info.get("verified") and _release_file(info.get("exe_url"))
             and re.fullmatch(r"[0-9a-f]{64}", str(info.get("sha256") or ""))
             and isinstance(info.get("size"), int) and MIN_EXE_BYTES < info["size"] <= MAX_EXE_BYTES):
@@ -341,8 +346,11 @@ def install(info: dict, progress=None, state: State | None = None) -> str:
         verify(tmp_path, info["sha256"], info["size"], str(current))
         # The transaction is on disk before anything is renamed, so a crash at any point leaves a
         # record of which copy is the previous one.
+        me = os.getpid()
         state.set("update_pending", {"txn": uuid.uuid4().hex, "from": __version__, "to": info["latest"],
-                                     "exe": str(current), "old": str(old_path(current)), "time": time.time()})
+                                     "exe": str(current), "old": str(old_path(current)), "time": time.time(),
+                                     # the process that will watch this update (this one), exactly
+                                     "watcher": {"pid": me, "created": common.process_created(me)}})
         try:
             swap(current, tmp_path)
         except Exception:
@@ -431,12 +439,18 @@ def acknowledge(state: State | None = None, exe: str | None = None) -> bool:
     return True
 
 
+def _owns(pending: dict, state: State) -> bool:
+    """`pending` is still the install's active transaction (checked before touching any file)."""
+    cur = state.get("update_pending") or {}
+    return bool(pending.get("txn")) and cur.get("txn") == pending.get("txn")
+
+
 def commit(pending: dict, state: State | None = None) -> None:
-    """Make the update final: remove the previous copy and the record. Only for a record this code
-    wrote for `pending['exe']`."""
+    """Make the update final: remove the previous copy and the record. Only while `pending` is
+    still the active transaction, and only for a record this code wrote for `pending['exe']`."""
     state = state or State()
     cur = Path(pending["exe"])
-    if not _same_path(pending.get("old", ""), str(old_path(cur))):
+    if not _owns(pending, state) or not _same_path(pending.get("old", ""), str(old_path(cur))):
         return
     for leftover in (old_path(cur), cur.with_name(cur.name + ".failed")):
         try:
@@ -444,23 +458,45 @@ def commit(pending: dict, state: State | None = None) -> None:
                 leftover.unlink()
         except OSError:
             pass
-    if (state.get("update_pending") or {}).get("txn") == pending.get("txn"):
-        state.set("update_pending", None)
+    state.set("update_pending", None)
 
 
 def reconcile_stale(state: State | None = None, exe: str | None = None, now=time.time) -> bool:
-    """If the old process died before finishing (reboot, killed), its record outlives every
-    deadline it could have acted on. A copy of the new version that has itself fully started and
-    passed its self-check then finishes the update. Returns True if it committed."""
+    """If the old process died before finishing (reboot, killed), its record outlives it. A copy of
+    the new version that has itself fully started and passed its self-check then finishes the
+    update, but only with evidence the watcher is gone (its exact process, id plus creation time,
+    no longer runs), not just because time passed (a suspended PC or a clock change). Returns True
+    if it committed."""
     state = state or State()
     exe = exe or sys.executable
     pending = state.get("update_pending")
     if not pending or now() - float(pending.get("time", now())) < HEALTH_TIMEOUT + 120:
         return False               # the watcher may still be deciding
+    w = pending.get("watcher") or {}
+    if common.process_alive(w.get("pid"), w.get("created")):
+        return False               # still running: it decides
     if pending.get("to") != __version__ or not _same_path(pending.get("exe", ""), exe):
         return False
     commit(pending, state)
     return True
+
+
+def retire_legacy_old(state: State | None = None, exe: str | None = None) -> bool:
+    """Versions 1.0.2-1.0.4 updated without a transaction record and left Nestsweep.exe.old for the
+    new version to remove once it had started. With no transaction recorded, a copy that has fully
+    started and passed its self-check removes that leftover, as those versions expected."""
+    state = state or State()
+    exe = exe or sys.executable
+    if not common.FROZEN or state.get("update_pending"):
+        return False
+    old = old_path(Path(exe))
+    try:
+        if old.is_file() and not _same_path(str(old), sys.executable):
+            old.unlink()
+            return True
+    except OSError:
+        pass
+    return False
 
 
 def _acknowledged(pending: dict, proc=None) -> bool:
@@ -476,11 +512,13 @@ def _acknowledged(pending: dict, proc=None) -> bool:
 
 
 def watch_new_version(proc=None, state: State | None = None, timeout: float = HEALTH_TIMEOUT,
-                      sleep=time.sleep, now=time.time) -> str:
-    """Run by the old process after its window has closed. Returns "ok" once the new version
-    reports healthy, or puts the previous version back and returns "rolled_back"."""
+                      sleep=time.sleep, now=time.time, pending: dict | None = None) -> str:
+    """Run by the old process after its window has closed, with its own copy of the transaction it
+    started (`pending`). Returns "ok" once the new version reports healthy, or puts the previous
+    version back and returns "rolled_back". Commit and rollback both re-check that this is still
+    the install's active transaction before touching any file."""
     state = state or State()
-    pending = state.get("update_pending")
+    pending = dict(pending) if pending else state.get("update_pending")
     if not pending:
         return "ok"
     deadline = now() + timeout
@@ -499,6 +537,8 @@ def rollback(pending: dict, proc=None, state: State | None = None, launch=True) 
     """Put the kept previous version back in place and start it."""
     state = state or State()
     cur, old = Path(pending["exe"]), Path(pending["old"])
+    if not _owns(pending, state):
+        return                   # another transaction is active now; its files aren't ours
     if not _same_path(str(old), str(old_path(cur))):
         state.set("update_pending", None)
         return                   # not a record this code wrote; touch nothing

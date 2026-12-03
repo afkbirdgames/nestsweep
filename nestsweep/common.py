@@ -74,6 +74,57 @@ def elevated_as_other_user() -> bool:
         return False
 
 
+# ---------------------------------------------------------------- processes
+
+def process_created(pid: int):
+    """A process's creation time (FILETIME), which with its id identifies it even after ids are
+    reused. None if it can't be read."""
+    try:
+        from ctypes import wintypes
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        k.OpenProcess.restype = ctypes.c_void_p
+        k.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        k.CloseHandle.argtypes = [ctypes.c_void_p]
+        k.GetProcessTimes.argtypes = [ctypes.c_void_p] + [ctypes.POINTER(wintypes.FILETIME)] * 4
+        h = k.OpenProcess(0x1000, False, int(pid))            # PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            return None
+        try:
+            t = [wintypes.FILETIME() for _ in range(4)]
+            if not k.GetProcessTimes(h, *[ctypes.byref(x) for x in t]):
+                return None
+            return (t[0].dwHighDateTime << 32) | t[0].dwLowDateTime
+        finally:
+            k.CloseHandle(h)
+    except (OSError, AttributeError, ValueError):
+        return None
+
+
+def process_alive(pid, created) -> bool:
+    """Is that exact process (id and creation time) still running?"""
+    if not pid or created is None:
+        return False
+    try:
+        from ctypes import wintypes
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        k.OpenProcess.restype = ctypes.c_void_p
+        k.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        k.CloseHandle.argtypes = [ctypes.c_void_p]
+        k.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.DWORD)]
+        h = k.OpenProcess(0x1000, False, int(pid))
+        if not h:
+            return ctypes.get_last_error() == 5      # access denied: it exists, so assume it's alive
+        try:
+            code = wintypes.DWORD()
+            if not k.GetExitCodeProcess(h, ctypes.byref(code)) or code.value != 259:   # STILL_ACTIVE
+                return False
+        finally:
+            k.CloseHandle(h)
+        return process_created(pid) == created
+    except (OSError, AttributeError, ValueError):
+        return True                                  # can't tell: don't act as if it were gone
+
+
 # ---------------------------------------------------------------- one copy at a time
 
 _INSTANCE = None

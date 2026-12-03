@@ -295,11 +295,16 @@ def exists(item: StartupItem) -> bool:
     return True
 
 
-def set_enabled(item: StartupItem, enable: bool) -> None:
+def set_enabled(item: StartupItem, enable: bool, expect_command: str | None = None) -> None:
     """The record is written before the change (so a crash right after still leaves Nestsweep's
-    undo knowing it made it), and again afterwards as "done"."""
+    undo knowing it made it), and again afterwards as "done". With `expect_command`, the entry is
+    read from Windows once more right before the write and must still have that command."""
     d = item.detail or {}
     kind = d.get("kind")
+    if expect_command is not None:
+        cur = live(item)
+        if cur is None or cur.command != expect_command:
+            raise RuntimeError(f"{item.name} changed just now, so it was left alone. Scan again.")
     # v2 rows are written before the change and get "done" after it; older rows were only ever
     # written after a successful change.
     row = common.journal_add("startup_manager", item.id, "enable" if enable else "disable", dict(asdict(item), v=2))
@@ -329,9 +334,9 @@ def set_enabled(item: StartupItem, enable: bool) -> None:
             start = __import__("json").loads(rows[0]["data"])["start"] if rows else 3
         else:
             # The record is written before the change, so it survives a crash right after it.
-            live = v.get("Start")
+            live_start = v.get("Start")
             if not rows:
-                common.journal_add("startup_manager", "svc:" + svc, "disable", {"start": live if live in (2, 3, 4) else d["start"]})
+                common.journal_add("startup_manager", "svc:" + svc, "disable", {"start": live_start if live_start in (2, 3, 4) else d["start"]})
             start = 3   # demand start: stops auto-start without breaking apps that start it on demand
         with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, f"SYSTEM\\CurrentControlSet\\Services\\{svc}", 0, winreg.KEY_SET_VALUE) as k:
             winreg.SetValueEx(k, "Start", 0, winreg.REG_DWORD, start)

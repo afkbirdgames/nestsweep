@@ -309,57 +309,82 @@ def _scan_file_key(r: Rule, folder: str, masks: list[str], flags: set[str], out:
             out.append(Finding(r.id, "dir", d, 0, base, base_id, ident))
 
 
-def reg_fingerprint(root: int, sub: str, value: str | None = None, depth: int = 0) -> str:
-    """A digest of exactly what a registry key (its values and every subkey, recursively) or one
-    value holds. Recorded in the plan and compared right before deleting, so a key that gained or
-    changed entries after the analysis is left alone."""
+def _value_digest(data) -> str:
     import hashlib
-    h = hashlib.sha256()
-    vals = common.reg_values(root, sub)
+    return hashlib.sha256(repr(data).encode("utf-8", "replace")).hexdigest()
+
+
+def _read_key(root: int, path: str):
+    """(value name -> (data, type), subkey names) of one key, read on one handle. Raises on any
+    error, so an unreadable key is never mistaken for an empty one."""
+    vals, subs = {}, []
+    with winreg.OpenKey(root, path, 0, winreg.KEY_READ) as k:
+        nsub, nval, _ = winreg.QueryInfoKey(k)
+        for i in range(nval):
+            name, data, typ = winreg.EnumValue(k, i)
+            vals[name] = (data, typ)
+        for i in range(nsub):
+            subs.append(winreg.EnumKey(k, i))
+    return vals, sorted(subs)
+
+
+def reg_snapshot(root: int, sub: str, value: str | None = None, depth: int = 0) -> list:
+    """Exactly what the user approves deleting, in one read: every subkey (relative path, deepest
+    first) with each value name *and a digest of its content*. Cleaning compares each value right
+    before deleting it and removes only keys left empty, so a value rewritten or added after the
+    analysis survives, and so does its key."""
+    if depth > 32:
+        raise OSError("registry key is nested too deeply")
+    vals, subs = _read_key(root, sub)
     if value is not None:
-        h.update(repr(vals.get(value)).encode("utf-8", "replace"))
-        return h.hexdigest()
-    for name in sorted(vals):
-        h.update(repr((name, vals[name])).encode("utf-8", "replace"))
-    if depth > 32:
-        raise OSError("registry key is nested too deeply")
-    for child in sorted(common.reg_subkeys(root, sub)):
-        h.update(b"\x00k" + child.encode("utf-8", "replace") + reg_fingerprint(root, sub + "\\" + child, None, depth + 1).encode())
-    return h.hexdigest()
-
-
-def reg_snapshot(root: int, sub: str, depth: int = 0) -> list[tuple[str, list[str]]]:
-    """Every subkey (relative path) and its value names, deepest first: exactly what the user
-    approved deleting. Cleaning removes these values and then only keys left empty, so anything
-    an app adds after the final check (a new value or subkey) survives."""
-    if depth > 32:
-        raise OSError("registry key is nested too deeply")
+        if value not in vals:
+            raise FileNotFoundError(value)
+        return [["", [[value, _value_digest(vals[value])]]]]
     out = []
-    for child in sorted(common.reg_subkeys(root, sub)):
-        out += [(child + ("\\" + rel if rel else ""), names)
-                for rel, names in reg_snapshot(root, sub + "\\" + child, depth + 1)]
-    out.append(("", sorted(common.reg_values(root, sub))))
+    for child in subs:
+        out += [[child + ("\\" + rel if rel else ""), names]
+                for rel, names in reg_snapshot(root, sub + "\\" + child, None, depth + 1)]
+    out.append(["", sorted([n, _value_digest(v)] for n, v in vals.items())])
     return out
 
 
-def _delete_snapshot(root: int, sub: str, snapshot) -> None:
-    """Delete the approved values, then each approved key only if nothing is left in it."""
+def reg_fingerprint(snapshot) -> str:
+    import hashlib
+    return hashlib.sha256(repr(snapshot).encode("utf-8", "replace")).hexdigest()
+
+
+def _delete_snapshot(root: int, sub: str, snapshot, whole_keys: bool = True) -> int:
+    """Delete the approved values whose content is still exactly what was approved, then (with
+    whole_keys) each approved key only if nothing at all is left in it. Returns how many approved
+    values were left alone because they changed."""
+    kept = 0
     for rel, names in snapshot:                       # deepest first
         path = sub + ("\\" + rel if rel else "")
         try:
             with winreg.OpenKey(root, path, 0, winreg.KEY_SET_VALUE | winreg.KEY_READ) as k:
-                for n in names:
+                for name, digest in names:
                     try:
-                        winreg.DeleteValue(k, n)
+                        data, typ = winreg.QueryValueEx(k, name)
                     except FileNotFoundError:
-                        pass
+                        continue
+                    if _value_digest((data, typ)) != digest:
+                        kept += 1                     # rewritten since it was approved: keep it
+                        continue
+                    winreg.DeleteValue(k, name)
         except FileNotFoundError:
             continue
-        if not common.reg_values(root, path) and not common.reg_subkeys(root, path):
+        if not whole_keys:
+            continue
+        try:
+            vals, subs = _read_key(root, path)
+        except OSError:
+            continue                                  # can't tell it's empty: keep it
+        if not vals and not subs:
             try:
                 winreg.DeleteKey(root, path)          # fails if a subkey appeared meanwhile: then it stays
             except OSError:
                 pass
+    return kept
 
 
 def _scan_reg_key(r: Rule, key: str, value: str | None, out: list[Finding]) -> None:
@@ -370,12 +395,11 @@ def _scan_reg_key(r: Rule, key: str, value: str | None, out: list[Finding]) -> N
     if not common.reg_key_exists(root, sub):
         return
     try:
-        if value is None:
-            out.append(Finding(r.id, "reg", key, ident=("reg", reg_fingerprint(root, sub), reg_snapshot(root, sub))))
-        elif value in common.reg_values(root, sub):
-            out.append(Finding(r.id, "reg", f"{key}|{value}", ident=("reg", reg_fingerprint(root, sub, value))))
+        snap = reg_snapshot(root, sub, value)
     except OSError:
-        pass
+        return
+    target = key if value is None else f"{key}|{value}"
+    out.append(Finding(r.id, "reg", target, ident=("reg", reg_fingerprint(snap), snap)))
 
 
 def recycle_bin_info() -> dict:
@@ -502,15 +526,16 @@ def clean(findings: list[Finding], progress=None) -> dict:
                         continue
                     key, _, value = f.target.partition("|")
                     root, sub = common.split_key(key)
-                    if not f.ident or f.ident[0] != "reg" or f.ident[1] != reg_fingerprint(root, sub, value or None):
+                    try:
+                        same = bool(f.ident) and f.ident[0] == "reg" and len(f.ident) > 2 and \
+                            f.ident[1] == reg_fingerprint(reg_snapshot(root, sub, value or None))
+                    except OSError:
+                        same = False
+                    if not same:
                         stats["changed"] += 1           # gained or changed entries since the analysis
                         continue
-                    if value:
-                        with winreg.OpenKey(root, sub, 0, winreg.KEY_SET_VALUE) as k:
-                            winreg.DeleteValue(k, value)
-                    elif len(f.ident) > 2:
-                        _delete_snapshot(root, sub, f.ident[2])     # only what was approved
-                    else:
+                    # Only what was approved, each value compared again right before it goes.
+                    if _delete_snapshot(root, sub, f.ident[2], whole_keys=not value):
                         stats["changed"] += 1
                 elif f.kind == "action":
                     pins.release()            # our hold on a folder mustn't block the action

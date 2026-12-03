@@ -9,6 +9,12 @@ administrator account. One VM should have a second administrator account (for ov
 UAC). Install a few throwaway programs (a per-user app such as one installed to
 `%LOCALAPPDATA%\Programs`, an all-users MSI, a Store app) and some test files.
 
+## 0. Test suite on real Windows (release gate)
+- `py -3.11 -m pip install --require-hashes --no-deps -r requirements-bootstrap.lock`, then
+  `py -3.11 -m pip install --require-hashes --no-build-isolation -r requirements-build.lock`, then
+  `py -3.11 -m unittest discover -s tests -v`. Every test passes or skips for a stated reason.
+  The quarantine tests exercise the native rename (move, restore, collision, purge).
+
 ## 1. Elevation and accounts (NS-02)
 - Start normally, then **Restart as administrator**: only one window remains, nothing errors.
 - Signed in as the standard user, elevate with the *other* administrator's password: the "Running

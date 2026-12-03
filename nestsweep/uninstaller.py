@@ -135,8 +135,10 @@ def run_uninstaller(sw: Software, quiet: bool = False, progress=None) -> dict:
     if progress:
         progress("launching_installer")
     if sw.is_store_app:
+        # Synchronous: Remove-AppxPackage returns when Windows has removed the package (strict mode
+        # makes any failure raise). Absence is then confirmed by registration_state in outcome().
         common.powershell("Remove-AppxPackage -Package $env:NS_PKG", args={"pkg": sw.id[5:]}, strict=True)
-        return {"code": 0, "helpers_running": False}
+        return {"code": 0, "helpers_running": False, "tracked": True, "helpers_unknown": False}
     cmd = sw.quiet_uninstall_string if quiet and sw.quiet_uninstall_string else sw.uninstall_string
     # MsiExec /I{GUID} opens a modify dialog; /X{GUID} removes.
     cmd = re.sub(r"(?i)(msiexec(?:\.exe)?\s+)/I\s*(\{)", r"\1/X\2", cmd)
@@ -146,25 +148,27 @@ def run_uninstaller(sw: Software, quiet: bool = False, progress=None) -> dict:
     # Started suspended and put in a job before it runs, so every process it starts is followed,
     # whatever it's called (then resumed; if it can't be resumed it is stopped, never left frozen).
     proc = subprocess.Popen(f'"{common.sys32("cmd")}" /d /s /c "{cmd}"', creationflags=0x00000004)   # CREATE_SUSPENDED
-    try:
-        job = _Job.track(proc)
-    finally:
-        _resume(proc)
-    if progress:
-        progress("waiting_for_installer")
-    try:
+    job = None
+    try:                         # the job handle is closed on every path from here on
+        try:
+            job = _Job.track(proc)
+        finally:
+            _resume(proc)
+        if progress:
+            progress("waiting_for_installer")
         proc.wait()
         # Many uninstallers re-launch themselves from %TEMP% and exit immediately (Au_.exe, Un_A.exe ...).
         deadline = time.time() + 600
-
-        def busy() -> bool:
+        while True:
+            # One process snapshot per check; both answers come from it, so they can't disagree.
             now = _helpers()
-            return (job is not None and job.active()) or (before is not None and now is not None and bool(now - before))
-        while time.time() < deadline and busy():
+            unknown = before is None or now is None
+            running = (job is not None and job.active()) or (not unknown and bool(now - before))
+            if not running or time.time() >= deadline:
+                break
             time.sleep(1)
-        after = _helpers()
-        return {"code": proc.returncode, "helpers_running": busy(), "tracked": job is not None,
-                "helpers_unknown": before is None or after is None}
+        return {"code": proc.returncode, "helpers_running": running, "tracked": job is not None,
+                "helpers_unknown": unknown}
     finally:
         if job is not None:
             job.close()
@@ -392,20 +396,19 @@ def find_leftovers(sw: Software, others: list[Software] = ()) -> list[Leftover]:
             if img and safety.is_under(common.exe_from_command(img), loc) and not safety.is_critical_service(svc, v):
                 out.append(Leftover("service", svc, {"suggested": False, "loc": loc, "image": img}))
         try:
-            for t in common.powershell_json(
-                    "Get-ScheduledTask | ForEach-Object { $a=($_.Actions|Select-Object -First 1);"
-                    " [pscustomobject]@{Path=$_.TaskPath;Name=$_.TaskName;Exec=[string]$a.Execute} }"):
-                if (t["Exec"] and not safety.is_system_task(t["Path"])
-                        and safety.is_under(os.path.expandvars(t["Exec"].strip('"')), loc)):
-                    try:
-                        safety.check_task_ref(t["Path"], t["Name"])
-                        digest = common.powershell(_TASK_DIGEST, args={"path": t["Path"], "name": t["Name"]},
-                                                   strict=True).strip()
-                    except Exception:
-                        continue          # can't record its full definition, so it can't be re-checked
-                    out.append(Leftover("task", t["Path"] + t["Name"], {"path": t["Path"], "name": t["Name"],
-                                                                        "exec": t["Exec"], "digest": digest,
-                                                                        "loc": loc, "suggested": False}))
+            # One read per task: its exported definition gives both the program (to decide
+            # ownership) and the digest (to re-check at removal), so they describe the same task.
+            for t in common.powershell_json(_TASK_READ):
+                exe = os.path.expandvars((t.get("Exec") or "").strip('"'))
+                if not (exe and t.get("Digest") and not safety.is_system_task(t["Path"]) and safety.is_under(exe, loc)):
+                    continue
+                try:
+                    safety.check_task_ref(t["Path"], t["Name"])
+                except ValueError:
+                    continue
+                out.append(Leftover("task", t["Path"] + t["Name"], {"path": t["Path"], "name": t["Name"],
+                                                                    "exec": t["Exec"], "digest": t["Digest"],
+                                                                    "loc": loc, "suggested": False}))
         except Exception:
             pass
     # 4. Start Menu shortcuts named after the product
@@ -425,13 +428,14 @@ def find_leftovers(sw: Software, others: list[Software] = ()) -> list[Leftover]:
     return out
 
 
-# The task's whole definition (every action, trigger, account and setting), as a SHA-256 of its
-# exported XML: recorded when it is found and compared right before it is removed.
-_TASK_DIGEST = ("$t = @(Get-ScheduledTask | Where-Object { $_.TaskPath -eq $env:NS_PATH -and $_.TaskName -eq $env:NS_NAME });"
-                " if ($t.Count -ne 1) { throw 'task not found' }; $x = Export-ScheduledTask -InputObject $t[0];"
-                " -join ([Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::Unicode.GetBytes([string]$x))"
-                " | ForEach-Object { $_.ToString('x2') })")
-
+# Every non-Microsoft task, read once: its exported XML, the SHA-256 of that XML (the whole
+# definition: every action, trigger, account and setting) and the first program, from the same XML.
+_TASK_READ = ("Get-ScheduledTask | Where-Object { $_.TaskPath -notlike '\\Microsoft\\*' } | ForEach-Object {"
+              " $x = [string](Export-ScheduledTask -InputObject $_); $c = '';"
+              " try { $c = [string](([xml]$x).Task.Actions.Exec | Select-Object -First 1).Command } catch { };"
+              " [pscustomobject]@{ Path = $_.TaskPath; Name = $_.TaskName; Exec = $c;"
+              " Digest = (-join ([Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::Unicode.GetBytes($x))"
+              " | ForEach-Object { $_.ToString('x2') })) } }")
 
 def _maybe_shared(loc: str, sw: Software, others: list[Software], tokens: dict) -> bool:
     """Could this install folder hold another program too? True when it's named after the publisher

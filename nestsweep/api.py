@@ -127,6 +127,7 @@ class Api:
             self._ready = True
             updater.acknowledge()         # only for the transaction this process was started for
             updater.reconcile_stale()     # the old process died before finishing: finish for it
+            updater.retire_legacy_old()   # what 1.0.2-1.0.4's updater left for us to remove
         return True
 
     # ------------------------------------------------------------- self-update and the safety gate
@@ -165,11 +166,12 @@ class Api:
             raise BusyError("Wait for the current change to finish, then update.")
         try:
             exe = updater.install(info, progress=lambda m: self._progress("update", m))
+            record = updater.State().get("update_pending")  # the watcher keeps its own copy
             proc = updater.start_new_version(exe)       # rolls back on the spot if it can't start
             # This process stays alive (window closed) until the new version acknowledges this
             # update, and puts this version back if it doesn't. The change lock is held until
             # the window closes, so nothing else can start in between.
-            self.after_close = lambda: updater.watch_new_version(proc)
+            self.after_close = lambda: updater.watch_new_version(proc, pending=record)
             self._closing = True
         finally:
             if not getattr(self, "_closing", False):
@@ -427,29 +429,29 @@ class Api:
     def sm_set_enabled(self, item_id: str, on: bool, confirmed: bool = False):
         """Switching back on something Nestsweep switched off is an undo and stays allowed under a
         required update; anything else is a change. Switching off a security, audio, input or
-        accessibility helper needs the user's explicit confirmation."""
-        item = self._cache["sm"][item_id]
-        undo = False
-        if on:
-            # An undo only counts if the entry, read from Windows right now, is still the one
-            # Nestsweep switched off (same command) and is still off.
-            now = startup_manager.live(item)
-            undo = bool(now) and now.command == item.command and not now.enabled and \
-                startup_manager.disabled_by_nestsweep(now)
-            if now is not None:
-                item = self._cache["sm"][item_id] = now
-        if not on and startup_manager.needs_care(item) and not confirmed:
-            raise PermissionError(f"Switching off {item.name} could turn off protection, sound, input or "
-                                  "accessibility. Confirm to continue.")
-        return self._sm_toggle(item, bool(on), recovery=undo)
+        accessibility helper needs the user's explicit confirmation.
 
-    def _sm_toggle(self, item, on: bool, recovery: bool):
-        @_changes(recovery=recovery)
-        def run(self):
-            startup_manager.set_enabled(item, on)
-            item.enabled = on
+        Everything happens under the change lock: the entry is read from Windows again, classified
+        (undo or change), gated, and changed, and set_enabled re-checks right before writing that
+        the entry still has the command that was read."""
+        cached = self._cache["sm"][item_id]
+        if not on and startup_manager.needs_care(cached) and not confirmed:
+            raise PermissionError(f"Switching off {cached.name} could turn off protection, sound, input or "
+                                  "accessibility. Confirm to continue.")
+        if not self._change_lock.acquire(blocking=False):
+            raise BusyError("Nestsweep is still finishing another change. Try again when it's done.")
+        try:
+            now = startup_manager.live(cached)
+            if now is None or now.command != cached.command:
+                raise RuntimeError(f"{cached.name} changed since the list was loaded. Scan again.")
+            undo = bool(on) and not now.enabled and startup_manager.disabled_by_nestsweep(now)
+            self._gate(recovery=undo)
+            startup_manager.set_enabled(now, bool(on), expect_command=cached.command)
+            now.enabled = bool(on)
+            self._cache["sm"][item_id] = now
             return True
-        return run(self)
+        finally:
+            self._change_lock.release()
 
     # ------------------------------------------------------------- software updates
 

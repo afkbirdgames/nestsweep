@@ -197,6 +197,7 @@ class DialogTest(unittest.TestCase):
         a = api.Api()
         a._cache["sm"] = {"i": item}
         with mock.patch.object(sm, "disabled_by_nestsweep", return_value=False), \
+                mock.patch.object(sm, "live", return_value=item), \
                 mock.patch.object(sm, "set_enabled") as se:
             r = a.sm_set_enabled("i", False)
             self.assertEqual(r["kind"], "PermissionError")
@@ -246,13 +247,24 @@ class PolicyGateTest(unittest.TestCase):
         # NS-12/NS-16: the cached scan isn't enough; the entry read now must still match and be off.
         a = self.api({"required": True})
         a._cache["sm"] = {"i": sm.StartupItem("i", "startup_app", "Tool", "t.exe", "", "", False)}
-        for now in (None, sm.StartupItem("i", "startup_app", "Tool", "other.exe", "", "", False),
-                    sm.StartupItem("i", "startup_app", "Tool", "t.exe", "", "", True)):
+        for now, kind in ((None, "RuntimeError"), (sm.StartupItem("i", "startup_app", "Tool", "other.exe", "", "", False), "RuntimeError"),
+                          (sm.StartupItem("i", "startup_app", "Tool", "t.exe", "", "", True), "UpdateRequired")):
             with mock.patch.object(common, "FROZEN", True), mock.patch.object(sm, "set_enabled") as se, \
                     mock.patch.object(sm, "live", return_value=now), \
                     mock.patch.object(sm, "disabled_by_nestsweep", return_value=True):
-                self.assertEqual(a.sm_set_enabled("i", True)["kind"], "UpdateRequired", now)
+                self.assertEqual(a.sm_set_enabled("i", True)["kind"], kind, now)
             se.assert_not_called()
+
+    def test_entry_is_rechecked_right_before_writing(self):
+        """R2-05 (round 4): a replacement between the check and the write is refused."""
+        item = sm.StartupItem("i", "startup_app", "Tool", "t.exe", "", "", True, True,
+                              {"kind": "reg", "hive": 1, "key": "k", "view": 0, "approved": "Run", "value": "Tool"})
+        swapped = sm.StartupItem("i", "startup_app", "Tool", "evil.exe", "", "", True)
+        with mock.patch.object(sm, "live", return_value=swapped), mock.patch.object(sm, "_set_approved") as w, \
+                mock.patch.object(common, "journal_add") as j, self.assertRaises(RuntimeError):
+            sm.set_enabled(item, False, expect_command="t.exe")
+        w.assert_not_called()
+        j.assert_not_called()
 
     def test_first_change_waits_for_the_update_check(self):
         a = api.Api()
@@ -948,13 +960,14 @@ class CleanupRound2Test(unittest.TestCase):
         rm.assert_not_called()
         self.assertEqual(stats["changed"], 1)
 
-    def test_only_the_approved_snapshot_is_deleted(self):
-        """NEW-08 (round 3): something added after the final check survives."""
-        tree = {"K": {"vals": {"a": 1}, "subs": ["S"]}, "K\\S": {"vals": {"b": 2, "late": 3}, "subs": []}}
-        deleted_vals, deleted_keys = [], []
+    def fake_registry(self, tree):
+        """tree: path -> {"vals": {name: data}, "subs": [names]}; returns patches for winreg calls."""
+        log = {"deleted_vals": [], "deleted_keys": []}
 
         class Key:
             def __init__(self, path):
+                if path not in tree:
+                    raise FileNotFoundError(path)
                 self.path = path
 
             def __enter__(self):
@@ -962,24 +975,58 @@ class CleanupRound2Test(unittest.TestCase):
 
             def __exit__(self, *a):
                 pass
-        with mock.patch.object(cc.winreg, "OpenKey", side_effect=lambda root, path, *a: Key(path)), \
-                mock.patch.object(cc.winreg, "DeleteValue", side_effect=lambda k, n: (deleted_vals.append((k.path, n)),
-                                                                                    tree[k.path]["vals"].pop(n))), \
-                mock.patch.object(cc.winreg, "DeleteKey", side_effect=lambda root, path: deleted_keys.append(path)), \
-                mock.patch.object(common, "reg_values", side_effect=lambda root, path: tree[path]["vals"]), \
-                mock.patch.object(common, "reg_subkeys", side_effect=lambda root, path: tree[path]["subs"]):
-            cc._delete_snapshot(0, "K", [("S", ["b"]), ("", ["a"])])     # "late" wasn't approved
-        self.assertEqual(deleted_vals, [("K\\S", "b"), ("K", "a")])
-        self.assertEqual(deleted_keys, [])                                # S still holds "late", so K keeps S
+        w = cc.winreg
+        return log, [
+            mock.patch.object(w, "OpenKey", side_effect=lambda root, path, *a: Key(path)),
+            mock.patch.object(w, "QueryInfoKey", side_effect=lambda k: (len(tree[k.path]["subs"]), len(tree[k.path]["vals"]), 0)),
+            mock.patch.object(w, "EnumValue", side_effect=lambda k, i: (lambda n: (n, tree[k.path]["vals"][n], 1))(sorted(tree[k.path]["vals"])[i])),
+            mock.patch.object(w, "EnumKey", side_effect=lambda k, i: sorted(tree[k.path]["subs"])[i]),
+            mock.patch.object(w, "QueryValueEx", side_effect=lambda k, n: (tree[k.path]["vals"][n], 1) if n in tree[k.path]["vals"] else (_ for _ in ()).throw(FileNotFoundError(n))),
+            mock.patch.object(w, "DeleteValue", side_effect=lambda k, n: (log["deleted_vals"].append((k.path, n)), tree[k.path]["vals"].pop(n))),
+            mock.patch.object(w, "DeleteKey", side_effect=lambda root, path: log["deleted_keys"].append(path)),
+        ]
 
-    def test_fingerprint_covers_values_and_subkeys(self):
-        tree = {"K": ({"a": (1, 4)}, ["S"]), "K\\S": ({"b": ("x", 1)}, [])}
-        vals = lambda root, sub: tree[sub][0]
-        subs = lambda root, sub: tree[sub][1]
-        with mock.patch.object(common, "reg_values", vals), mock.patch.object(common, "reg_subkeys", subs):
-            before = cc.reg_fingerprint(0, "K")
-            tree["K\\S"] = ({"b": ("x", 1), "new": ("y", 1)}, [])
-            self.assertNotEqual(before, cc.reg_fingerprint(0, "K"))
+    def run_patches(self, patches, fn):
+        for p in patches:
+            p.start()
+        try:
+            return fn()
+        finally:
+            for p in patches:
+                p.stop()
+
+    def test_only_approved_unchanged_values_are_deleted(self):
+        """NEW-08 (round 4): added *and rewritten* values survive, and so does their key."""
+        tree = {"K": {"vals": {"a": 1}, "subs": ["S"]}, "K\\S": {"vals": {"b": 2, "c": 3}, "subs": []}}
+        log, patches = self.fake_registry(tree)
+
+        def go():
+            snap = cc.reg_snapshot(0, "K")
+            tree["K\\S"]["vals"]["late"] = 9              # added after approval
+            tree["K\\S"]["vals"]["c"] = 4                 # rewritten after approval
+            return cc._delete_snapshot(0, "K", snap)
+        kept = self.run_patches(patches, go)
+        self.assertEqual(sorted(log["deleted_vals"]), [("K", "a"), ("K\\S", "b")])
+        self.assertEqual(log["deleted_keys"], [])
+        self.assertEqual(kept, 1)
+
+    def test_fingerprint_comes_from_the_same_read_and_sees_changes(self):
+        tree = {"K": {"vals": {"a": 1}, "subs": ["S"]}, "K\\S": {"vals": {"b": "x"}, "subs": []}}
+        log, patches = self.fake_registry(tree)
+
+        def go():
+            before = cc.reg_fingerprint(cc.reg_snapshot(0, "K"))
+            tree["K\\S"]["vals"]["b"] = "y"
+            return before, cc.reg_fingerprint(cc.reg_snapshot(0, "K"))
+        before, after = self.run_patches(patches, go)
+        self.assertNotEqual(before, after)
+
+    def test_unreadable_key_is_never_taken_as_empty(self):
+        tree = {"K": {"vals": {"a": 1}, "subs": []}}
+        log, patches = self.fake_registry(tree)
+        patches.append(mock.patch.object(cc.winreg, "QueryInfoKey", side_effect=PermissionError(5, "denied")))
+        self.run_patches(patches, lambda: cc._delete_snapshot(0, "K", [["", [["a", cc._value_digest((1, 1))]]]]))
+        self.assertEqual(log["deleted_keys"], [])
 
     def test_file_delete_handle_shuts_out_writers(self):
         w = object.__new__(safety._Win32)
@@ -1217,12 +1264,29 @@ class QuarantineRound3Test(unittest.TestCase):
             safety.move_by_handle(str(f), str(link / "a.txt"))
         self.assertEqual(list(real.iterdir()), [])
 
-    def test_purge_goes_through_the_checked_object(self):
+    def test_interrupted_purge_keeps_the_item_listed(self):
+        """R3-05: a purge that stops part-way leaves the item where it was, still listed."""
         e = quarantine.move_in(str(self.item), "Tool", "folder")
-        with mock.patch.object(safety, "move_by_handle", wraps=safety.move_by_handle) as mv:
+        with mock.patch.object(quarantine.shutil, "rmtree", side_effect=PermissionError(32, "in use")), \
+                self.assertRaises(PermissionError):
             quarantine.purge(e["id"])
-        self.assertEqual(mv.call_args.kwargs["expect"], e["ident"])
-        self.assertFalse(Path(e["stored"]).exists())
+        self.assertEqual([x["id"] for x in quarantine.list_items()], [e["id"]])
+        quarantine.purge(e["id"])                          # retry works
+        self.assertEqual(quarantine.list_items(), [])
+
+    def test_pruning_only_ever_removes_the_records_own_slot(self):
+        """R3-02: a stale record can't make Nestsweep remove a folder elsewhere."""
+        root = quarantine.user_root()
+        root.mkdir(parents=True, exist_ok=True)
+        victim = Path(tempfile.mkdtemp()) / "Empty"
+        victim.mkdir()
+        (root / "0123456789ab").mkdir()
+        (root / quarantine.MANIFEST).write_text(json.dumps([
+            {"id": "0123456789ab", "stored": str(victim / "gone")},             # parent outside quarantine
+            {"id": "../../escape", "stored": str(victim / "gone2")}]))
+        quarantine.move_in(str(self.item), "Tool", "folder")
+        self.assertTrue(victim.exists())
+        self.assertFalse((root / "0123456789ab").exists())
 
 
 class Round3MiscTest(unittest.TestCase):
@@ -1255,7 +1319,10 @@ class Round3MiscTest(unittest.TestCase):
         removal = src.split('if lo.kind == "task":')[1].split('elif lo.kind == "service":')[0]
         self.assertIn("Export-ScheduledTask", removal.split("NS_DIGEST")[0])
         self.assertIn('"digest": lo.detail.get("digest", "")', removal)
-        self.assertIn("_TASK_DIGEST", src.split("def find_leftovers")[1])
+        # NS-05 (round 4): ownership and digest come from one read of the same exported XML
+        self.assertIn("powershell_json(_TASK_READ)", src.split("def find_leftovers")[1])
+        self.assertIn("([xml]$x).Task.Actions.Exec", un._TASK_READ)
+        self.assertIn("GetBytes($x)", un._TASK_READ)
 
     def test_rename_structure_is_laid_out_by_ctypes(self):
         src = Path(safety.__file__).read_text(encoding="utf-8")
@@ -1273,6 +1340,150 @@ class Round3MiscTest(unittest.TestCase):
     def test_rerunning_a_tag_build_refuses_instead_of_updating(self):
         vm = (ROOT / "docs" / "VM-TESTING.md").read_text(encoding="utf-8")
         self.assertNotIn("push again: the draft is updated", vm)
+
+
+# ---------------------------------------------------------------- round 4 (re-audit R3-01..R3-07)
+
+class RenameRound4Test(unittest.TestCase):
+    """R3-01: the rename uses an absolute destination (no root handle) and is checked afterwards."""
+    def test_windows_path_renames_absolutely_and_verifies(self):
+        calls = {}
+        src, dst = os.path.abspath("/x/a"), os.path.abspath("/y/b")
+
+        class W:
+            def open_for_move(self, p, d): return "h"
+            def open_target_folder(self, p): return "hd"
+            def open_meta(self, p, d): return "hr"
+            def attributes(self, h): return safety.FILE_ATTRIBUTE_DIRECTORY if h == "hd" else 0
+            def identity(self, h): return (1, 2, 3, 4)
+            def dos_path(self, h): return os.path.dirname(dst) if h == "hd" else dst
+            def rename(self, h, *args, **kw): calls["rename"] = (args, kw)
+            def close(self, h): pass
+        with mock.patch.object(safety.os, "name", "nt"), mock.patch.object(safety, "_win32", lambda: W()), \
+                mock.patch.object(safety, "long_path", lambda p: p):
+            safety.move_by_handle(src, dst)
+        args, kw = calls["rename"]
+        self.assertEqual(kw, {})                             # no RootDirectory
+        self.assertTrue(args[0].endswith(os.path.basename(dst)) and os.path.isabs(args[0].replace("\\??\\", "")))
+
+    def test_arrival_is_checked(self):
+        class W:
+            def open_for_move(self, p, d): return "h"
+            def open_target_folder(self, p): return "hd"
+            def open_meta(self, p, d): return "hr"
+            def attributes(self, h): return safety.FILE_ATTRIBUTE_DIRECTORY if h == "hd" else 0
+            def identity(self, h): return (1, 2, 3, 4) if h == "h" else (9, 9, 9, 9)     # something else arrived
+            def dos_path(self, h): return os.path.abspath("/y") if h == "hd" else os.path.abspath("/y/b")
+            def rename(self, h, *a, **k): pass
+            def close(self, h): pass
+        with mock.patch.object(safety.os, "name", "nt"), mock.patch.object(safety, "_win32", lambda: W()), \
+                mock.patch.object(safety, "long_path", lambda p: p), self.assertRaises(OSError):
+            safety.move_by_handle(os.path.abspath("/x/a"), os.path.abspath("/y/b"))
+
+    def test_handle_relative_rename_is_no_longer_used(self):
+        src = Path(safety.__file__).read_text(encoding="utf-8")
+        self.assertNotIn("root=hd", src)
+
+
+class UpdateOwnershipRound4Test(unittest.TestCase):
+    """R3-03: one transaction can never touch another's files."""
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.cur = self.tmp / "Nestsweep.exe"
+        self.cur.write_bytes(b"new")
+        updater.old_path(self.cur).write_bytes(b"old")
+        self.first = {"txn": "first", "to": updater.__version__, "exe": str(self.cur),
+                      "old": str(updater.old_path(self.cur)), "time": 0.0}
+
+    def test_commit_and_rollback_check_ownership_before_any_file(self):
+        st = updater.State({"update_pending": dict(self.first, txn="second")})
+        updater.commit(self.first, st)
+        updater.rollback(self.first, None, st, launch=False)
+        self.assertTrue(updater.old_path(self.cur).exists())
+        self.assertEqual(self.cur.read_bytes(), b"new")
+        self.assertEqual(st.get("update_pending")["txn"], "second")
+
+    def test_watcher_acts_on_its_own_copy_of_the_transaction(self):
+        st = updater.State({"update_pending": dict(self.first, txn="second")})
+        hf = self.tmp / "h.json"
+        hf.write_text(json.dumps({"txn": "first", "version": updater.__version__, "pid": 1, "ppid": 1}))
+        with mock.patch.object(updater, "health_file", lambda: hf):
+            self.assertEqual(updater.watch_new_version(None, st, timeout=5, sleep=lambda s: None, pending=self.first), "ok")
+        self.assertTrue(updater.old_path(self.cur).exists())          # "second" owns it now
+
+    def test_no_second_update_while_one_is_unfinished(self):
+        st = updater.State({"update_pending": dict(self.first, time=time.time())})
+        info = {"available": True, "verified": True, "latest": "9.0.0", "sha256": "a" * 64, "size": 2_000_000,
+                "exe_url": updater.RELEASE_DOWNLOAD + "v9.0.0/Nestsweep.exe"}
+        with mock.patch.object(common, "FROZEN", True), mock.patch.object(common, "is_admin", return_value=False), \
+                mock.patch.object(updater, "_get") as get, self.assertRaises(RuntimeError):
+            updater.install(info, state=st)
+        get.assert_not_called()
+
+    def test_stale_record_needs_the_watcher_to_be_gone(self):
+        rec = dict(self.first, watcher={"pid": 4242, "created": 1})
+        st = updater.State({"update_pending": rec})
+        with mock.patch.object(common, "process_alive", return_value=True):
+            self.assertFalse(updater.reconcile_stale(st, exe=str(self.cur), now=lambda: 1e9))
+        self.assertTrue(updater.old_path(self.cur).exists())
+        with mock.patch.object(common, "process_alive", return_value=False):
+            self.assertTrue(updater.reconcile_stale(st, exe=str(self.cur), now=lambda: 1e9))
+        self.assertFalse(updater.old_path(self.cur).exists())
+
+    def test_legacy_old_copy_is_retired_only_without_a_transaction(self):
+        """R3-07"""
+        with mock.patch.object(common, "FROZEN", True):
+            self.assertFalse(updater.retire_legacy_old(updater.State({"update_pending": self.first}), exe=str(self.cur)))
+            self.assertTrue(updater.old_path(self.cur).exists())
+            self.assertTrue(updater.retire_legacy_old(updater.State({}), exe=str(self.cur)))
+        self.assertFalse(updater.old_path(self.cur).exists())
+
+
+class UninstallRound4Test(unittest.TestCase):
+    def run_with(self, helpers, job=None, resume=None):
+        proc = mock.Mock(returncode=0)
+        with mock.patch.object(common, "is_admin", return_value=False), mock.patch.object(un, "_remember_location"), \
+                mock.patch.object(un.subprocess, "Popen", return_value=proc), \
+                mock.patch.object(un._Job, "track", return_value=job), \
+                mock.patch.object(un, "_resume", side_effect=resume), \
+                mock.patch.object(un, "_helpers", side_effect=helpers), mock.patch.object(common, "sys32", return_value="cmd"):
+            return un.run_uninstaller(UninstallerTest.SW)
+
+    def test_one_snapshot_decides_both_answers(self):
+        """R3-04: a list that fails at the end is "unknown", never "finished"."""
+        job = mock.Mock()
+        job.active.return_value = False
+        r = self.run_with([set(), None], job=job)
+        self.assertTrue(r["helpers_unknown"])
+        with mock.patch.object(un, "registration_state", return_value="absent"):
+            self.assertIsNotNone(un.outcome(UninstallerTest.SW, r))
+        job.close.assert_called_once()
+
+    def test_job_is_closed_even_if_resuming_fails(self):
+        """R2-07 (round 4)"""
+        job = mock.Mock()
+        with self.assertRaises(OSError):
+            self.run_with([set()], job=job, resume=OSError("couldn't resume"))
+        job.close.assert_called_once()
+
+    def test_store_removal_reports_a_tracked_result(self):
+        store = un.Software("appx:p", "App", "1", "MS", "", "", 0, "", "", True)
+        with mock.patch.object(common, "is_admin", return_value=False), mock.patch.object(un, "_remember_location"), \
+                mock.patch.object(common, "powershell"):
+            r = un.run_uninstaller(store)
+        with mock.patch.object(un, "registration_state", return_value="absent"):
+            self.assertIsNone(un.outcome(store, r))
+
+
+class OwnerRound4Test(unittest.TestCase):
+    def test_empty_owner_answer_is_refused_not_treated_as_foreign(self):
+        pd = Path(tempfile.mkdtemp())
+        (pd / "Nestsweep").mkdir()
+        with mock.patch.dict(os.environ, {"ProgramData": str(pd)}), mock.patch.object(common, "is_admin", return_value=True), \
+                mock.patch.object(safety, "_acl_facts", return_value={"owner": "", "writers": []}), \
+                self.assertRaises(PermissionError):
+            safety.secure_machine_root()
+        self.assertEqual([p.name for p in pd.iterdir()], ["Nestsweep"])
 
 
 if __name__ == "__main__":
