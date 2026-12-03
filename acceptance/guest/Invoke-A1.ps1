@@ -60,6 +60,34 @@ function Invoke-Run2 {
     Write-Host ("run 2 exit code: " + (Get-Content (Join-Path $OutDir "run2.exit")).Trim())
 }
 
+function Set-BatchLogonRight([string] $sid, [bool] $grant) {
+    # Password-based scheduled tasks need "Log on as a batch job". A new standard account doesn't
+    # always have it, so the temporary user gets it for this run only; the original policy is put
+    # back afterwards. Only ever done on a disposable machine (CI runner or test VM).
+    $dir = Join-Path $env:TEMP ("a1-rights-" + [guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Path $dir | Out-Null
+    try {
+        $inf = Join-Path $dir "rights.inf"
+        & secedit /export /cfg $inf /areas USER_RIGHTS /quiet | Out-Null
+        $lines = Get-Content $inf
+        $i = [Array]::FindIndex([string[]]$lines, [Predicate[string]]{ param($l) $l -match '^SeBatchLogonRight\s*=' })
+        $entry = "*$sid"
+        if ($grant) {
+            if ($i -ge 0) { if ($lines[$i] -notmatch [regex]::Escape($entry)) { $lines[$i] = $lines[$i] + ",$entry" } }
+            else {
+                $p = [Array]::IndexOf([string[]]$lines, "[Privilege Rights]")
+                $lines = $lines[0..$p] + @("SeBatchLogonRight = $entry") + $lines[($p + 1)..($lines.Count - 1)]
+            }
+        } elseif ($i -ge 0) {
+            $lines[$i] = ($lines[$i] -replace (",?" + [regex]::Escape($entry)), "") -replace "=\s*,", "= "
+        }
+        Set-Content -Path $inf -Value $lines -Encoding Unicode
+        & secedit /configure /db (Join-Path $dir "a1.sdb") /cfg $inf /areas USER_RIGHTS /quiet | Out-Null
+    } finally {
+        Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
+    }
+}
+
 function Invoke-Run1 {
     Write-Host "== A1 run 1 (temporary standard user) =="
     $user = "nsA1" + (Get-Random -Maximum 99999)
@@ -69,8 +97,12 @@ function Invoke-Run1 {
     New-LocalUser -Name $user -Password $secure -PasswordNeverExpires -AccountNeverExpires `
         -Description "Nestsweep A1 run 1 (temporary)" | Out-Null
     Add-LocalGroupMember -Group "Users" -Member $user -ErrorAction SilentlyContinue
+    $sid = (New-Object Security.Principal.NTAccount($user)).Translate([Security.Principal.SecurityIdentifier]).Value
     $task = "NestsweepA1Run1_$user"
+    $exitFile = Join-Path $OutDir "run1.exit"
+    Remove-Item $exitFile -ErrorAction SilentlyContinue
     try {
+        Set-BatchLogonRight $sid $true
         # The standard user needs to read the checkout and write logs and test scratch files there.
         & icacls $Repo /grant "${user}:(OI)(CI)M" /T /Q | Out-Null
         & icacls $OutDir /grant "${user}:(OI)(CI)M" /T /Q | Out-Null
@@ -82,20 +114,31 @@ function Invoke-Run1 {
         Register-ScheduledTask -TaskName $task -Action $action -Settings $settings -User $user -Password $pw `
             -RunLevel Limited | Out-Null
         Start-ScheduledTask -TaskName $task
+        # Wait for the run's own exit file, not the task state: a task can still show "Ready" for a
+        # moment after Start-ScheduledTask, before Task Scheduler has actually started it.
         $deadline = (Get-Date).AddMinutes($TimeoutMinutes + 2)
-        do {
+        while (-not (Test-Path $exitFile) -and (Get-Date) -lt $deadline) {
             Start-Sleep -Seconds 5
-            $state = (Get-ScheduledTask -TaskName $task).State
-        } while ($state -eq "Running" -and (Get-Date) -lt $deadline)
-        Start-Sleep -Seconds 2
-        if (-not (Test-Path (Join-Path $OutDir "run1.exit"))) {
             $info = Get-ScheduledTaskInfo -TaskName $task
-            throw "run 1 didn't finish (task state $state, last result $($info.LastTaskResult))"
+            $state = (Get-ScheduledTask -TaskName $task).State
+            if ($state -ne "Running" -and $info.LastTaskResult -notin 267011, 267009, 267045 -and
+                    (Get-Date) -gt $info.LastRunTime.AddSeconds(20) -and -not (Test-Path $exitFile)) {
+                break                       # it ran and ended without writing the exit file
+            }
         }
-        Write-Host ("run 1 exit code: " + (Get-Content (Join-Path $OutDir "run1.exit")).Trim())
+        if (-not (Test-Path $exitFile)) {
+            $info = Get-ScheduledTaskInfo -TaskName $task
+            $diag = Join-Path $OutDir "run1-task-diagnostics.txt"
+            "state=$((Get-ScheduledTask -TaskName $task).State) lastResult=$($info.LastTaskResult) lastRun=$($info.LastRunTime)" |
+                Set-Content $diag
+            Get-ChildItem $OutDir | Format-Table -AutoSize | Out-String | Add-Content $diag
+            throw "run 1 didn't finish (last result $($info.LastTaskResult)); see $diag"
+        }
+        Write-Host ("run 1 exit code: " + (Get-Content $exitFile).Trim())
     }
     finally {
         Unregister-ScheduledTask -TaskName $task -Confirm:$false -ErrorAction SilentlyContinue
+        Set-BatchLogonRight $sid $false
         Remove-LocalUser -Name $user -ErrorAction SilentlyContinue
         $prof = Get-CimInstance Win32_UserProfile | Where-Object { $_.LocalPath -like "*\$user" }
         if ($prof) { $prof | Remove-CimInstance -ErrorAction SilentlyContinue }
