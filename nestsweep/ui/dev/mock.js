@@ -37,11 +37,16 @@
     cc_analyse: async (ids) => {
       for (let i = 0; i < 10; i++) { await wait(90); window.nestsweep.onProgress({ feature: "cleanup", text: "Checking " + rules[i % rules.length].name, pct: i / 10 }); }
       const r = {}; let t = 0, n = 0;
-      ids.forEach((id) => { const b = Math.round(sizes[id] || 0); const items = b ? Math.max(1, Math.round(b / 180000)) : 0; r[id] = { items, bytes: b }; t += b; n += items; });
-      return ok({ rules: r, total_bytes: t, total_items: n, blockers: ids.includes("discord.cache") ? { "discord.cache": ["discord.exe"] } : {}, time: new Date().toISOString().slice(0, 19).replace("T", " ") });
+      ids.forEach((id) => { const b = Math.round(sizes[id] || 0); const items = b ? Math.max(1, Math.round(b / 180000)) : 0; r[id] = { items, bytes: b, roots: b ? ["C:\\Users\\you\\AppData\\Local\\Temp"] : [] }; t += b; n += items; });
+      return ok({ plan: "mock-plan", ids, rules: r, total_bytes: t, total_items: n, blockers: ids.includes("discord.cache") ? { "discord.cache": ["discord.exe"] } : {}, time: new Date().toISOString().slice(0, 19).replace("T", " ") });
     },
     cc_blockers: async (ids) => ok(ids.includes("discord.cache") ? { "discord.cache": ["discord.exe"] } : {}),
-    cc_clean: async (ids) => { await wait(900); return ok({ files: 4210, bytes: ids.reduce((a, i) => a + (sizes[i] || 0), 0), errors: 0, skipped_in_use: 37 }); },
+    cc_clean: async (plan, ids) => { await wait(900); return ok({ files: 4210, bytes: ids.reduce((a, i) => a + (sizes[i] || 0), 0), errors: 0, skipped_in_use: 37, changed: 2, skipped_rules: [] }); },
+    rb_info: async () => ok({ items: 14, bytes: 312 * MB }),
+    rb_empty: async (items, bytes) => { await wait(400); return ok({ items, bytes }); },
+    qu_list: async () => ok([{ id: "q1", original: "C:\\Program Files\\Old Tool", program: "Old Tool", kind: "folder", size: 40 * MB, time: "2026-12-01 18:02:11", where: "machine" }]),
+    qu_restore: async () => ok("C:\\Program Files\\Old Tool"), qu_purge: async () => ok(true),
+    app_ready: async () => ok(true), licenses: async () => ok("Nestsweep - MIT License\n\n(third-party notices)"),
     un_scan: async () => { await wait(500); return ok(programs); },
     un_uninstall: async () => { await wait(800); return ok({ kept: [], leftovers: [{ id: "0:0", program: "Epic Games Launcher", kind: "folder", target: "C:\\Program Files (x86)\\Epic Games\\Launcher", size: 88 * MB, suggested: true }, { id: "0:1", program: "Epic Games Launcher", kind: "registry", target: "HKCU\\Software\\Epic Games\\EOS", size: 0, suggested: true }, { id: "0:2", program: "Epic Games Launcher", kind: "folder", target: "C:\\Users\\you\\AppData\\Local\\EpicGamesLauncher", size: 12 * MB, suggested: false }] }); },
     un_remove_leftovers: async (ids) => ok({ removed: ids.length, errors: [] }),
@@ -74,18 +79,18 @@
     ] }); },
     su_update: async (ids) => { await wait(900); return ok(ids.map((id) => ({ id, name: id, current: "", available: "", source: "winget", category: "application", status: "successfully_updated" }))); },
     su_skip: async () => ok(true),
-    du_scan: async () => { await wait(800); window.__counts.drivers = 2; return ok([
-      { id: "d1", name: "NVIDIA GeForce RTX 4070", category: "Display", manufacturer: "NVIDIA", version: "32.0.15.6094", date: "2025-08-14", problem: 0, attention: true, update: { title: "NVIDIA - Display - 32.0.15.8129", date: "2026-09-02" }, backups: [], can_backup: true },
-      { id: "d2", name: "Realtek PCIe 2.5GbE Family Controller", category: "Net", manufacturer: "Realtek", version: "10.68.815.2024", date: "2024-08-15", problem: 0, attention: true, update: { title: "Realtek - Net - 10.72", date: "2026-05-20" }, backups: ["Realtek_PCIe_10.68.zip"], can_backup: true },
+    du_scan: async () => { await wait(800); window.__counts.drivers = 2; return ok({ notes: [], devices: [
+      { id: "d1", name: "NVIDIA GeForce RTX 4070", category: "Display", manufacturer: "NVIDIA", version: "32.0.15.6094", date: "2025-08-14", problem: 0, attention: true, update: { title: "NVIDIA - Display - 32.0.15.8129", date: "2026-09-02" }, affected: ["NVIDIA GeForce RTX 4070"], backups: [], can_backup: true },
+      { id: "d2", name: "Realtek PCIe 2.5GbE Family Controller", category: "Net", manufacturer: "Realtek", version: "10.68.815.2024", date: "2024-08-15", problem: 0, attention: true, update: null, backups: ["Realtek_PCIe_10.68.zip"], can_backup: true },
       { id: "d3", name: "USB Composite Device", category: "USB", manufacturer: "(Standard USB Host Controller)", version: "10.0.26100.1", date: "2006-06-21", problem: 28, problem_text: "No driver installed", attention: true, update: null, backups: [], can_backup: false },
       { id: "d5", name: "Realtek High Definition Audio", category: "MEDIA", manufacturer: "Realtek", version: "6.0.9549.1", date: "2023-09-14", problem: 22, problem_text: "Disabled", attention: false, update: null, backups: [], can_backup: true },
       { id: "d4", name: "Logitech G Pro Wheel", category: "HIDClass", manufacturer: "Logitech", version: "2026.6.1", date: "2026-06-01", problem: 0, update: null, backups: [], can_backup: true },
-    ]); },
-    du_update: async (ids, rp) => { await wait(900); if (rp) return { ok: false, kind: "RestorePointError", error: "Windows didn't create a restore point. It allows one every 24 hours, or System Restore may be turned off for this drive." }; return ok({ results: ids.map((id) => ({ Id: id, ResultCode: 2, RebootRequired: true })), skipped: [] }); },
+    ] }); },
+    du_update: async (ids, rp) => { await wait(900); if (rp) return { ok: false, kind: "RestorePointError", error: "Windows didn't create a restore point. It allows one every 24 hours, or System Restore may be turned off for this drive." }; return ok({ results: ids.map((id) => ({ Id: id, Title: id, Found: true, ResultCode: 2, HResult: 0, RebootRequired: true })), skipped: [] }); },
     du_backup: async (ids) => ok(ids.map((i) => i + ".zip")),
-    du_restore: async () => ok({ device: "Realtek PCIe", version: "10.68", reboot_required: false }),
+    du_restore: async () => ok({ device: "Realtek PCIe", version: "10.68", expected: "10.68", verified: true, reboot_required: false }),
     update_status: async () => ok(location.search.includes("update") ? { current: "1.0.2", latest: "1.0.3", available: true, required: !location.search.includes("optional"), can_install: true, page: "https://github.com/afkbirdgames/nestsweep/releases/tag/v1.0.3", notes: "Fixes a case where Cleanup could skip files it should have removed.\nSafer handling of Store apps in the Uninstaller." } : { current: "1.0.2", latest: "1.0.2", available: false, required: false }),
-    update_install: async () => { await wait(1500); return { ok: false, kind: "ValueError", error: "the download doesn't match the published checksum, so it wasn't installed" }; },
+    update_install: async () => { await wait(1500); return { ok: false, kind: "ValueError", error: "the download doesn't match the signed release, so it wasn't installed" }; },
     restart_as_admin: async () => ok(true), open_path: async () => ok(true), open_url: async () => ok(true),
   };
   window.__counts = { startup_enabled: null, updates: null, asleep: null, drivers: null };

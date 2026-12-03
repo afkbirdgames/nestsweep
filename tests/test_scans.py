@@ -32,7 +32,9 @@ class ScanSmokeTest(unittest.TestCase):
         self.assertIsInstance(self.call("un_scan"), list)
         self.assertIsInstance(self.call("sm_scan"), list)
         self.assertIsInstance(self.call("po_scan"), list)
-        self.assertIsInstance(self.call("du_scan"), list)
+        self.assertIsInstance(self.call("du_scan")["devices"], list)
+        self.assertIsInstance(self.call("qu_list"), list)
+        self.assertIn("items", self.call("rb_info"))
         self.assertIn("items", self.call("su_scan", True))
 
     def test_device_listing_builds_devices(self):
@@ -49,9 +51,9 @@ class DriverOfferTest(unittest.TestCase):
 
     def test_only_newer_drivers_are_offered(self):
         dev = self._dev("2025-06-01")
-        older = {"Id": "a", "DriverHardwareID": "PCI\\VEN_1&DEV_2", "DriverVerDate": "2024-01-01"}
-        newer = {"Id": "b", "DriverHardwareID": "PCI\\VEN_1&DEV_2", "DriverVerDate": "2026-01-01"}
-        other = {"Id": "c", "DriverHardwareID": "PCI\\VEN_1&DEV_22", "DriverVerDate": "2027-01-01"}
+        older = {"Id": "a", "DriverHardwareID": "PCI\\VEN_1&DEV_2", "DriverVerDate": "2024-01-01", "DriverClass": "Display"}
+        newer = {"Id": "b", "DriverHardwareID": "PCI\\VEN_1&DEV_2", "DriverVerDate": "2026-01-01", "DriverClass": "Display"}
+        other = {"Id": "c", "DriverHardwareID": "PCI\\VEN_1&DEV_22", "DriverVerDate": "2027-01-01", "DriverClass": "Display"}
         with mock.patch.object(du, "scan_devices", return_value=[dev]), \
                 mock.patch.object(windows_update, "search", return_value=[older, other, newer]):
             got = du.scan()
@@ -59,7 +61,7 @@ class DriverOfferTest(unittest.TestCase):
 
     def test_downgrade_is_not_offered(self):
         dev = self._dev("2026-06-01")
-        older = {"Id": "a", "DriverHardwareID": "PCI\\VEN_1&DEV_2", "DriverVerDate": "2025-01-01"}
+        older = {"Id": "a", "DriverHardwareID": "PCI\\VEN_1&DEV_2", "DriverVerDate": "2025-01-01", "DriverClass": "Display"}
         with mock.patch.object(du, "scan_devices", return_value=[dev]), \
                 mock.patch.object(windows_update, "search", return_value=[older]):
             self.assertIsNone(du.scan()[0].update)

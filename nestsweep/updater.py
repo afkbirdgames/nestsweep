@@ -1,19 +1,36 @@
-"""Self-update from GitHub Releases.
+"""Self-update from GitHub Releases, trusted only through a signed release manifest.
 
-  check()   asks the GitHub API for the latest release (one HTTPS request, no other data sent).
-  install() downloads Nestsweep.exe, checks its SHA-256 against the release's .sha256 file and,
-            once releases are code-signed, that it is signed by the same publisher as the running
-            copy. Then it swaps the files and restarts.
+Trust model (1.0.5 onward)
+  Every release carries Nestsweep.release.json: a manifest naming the app, channel, version, tag,
+  the exe's SHA-256 and size, the minimum safe version and the release notes, signed with Ed25519
+  by a key that only exists on the maintainer's PC (tools/release_sign.py). This copy ships the
+  public half (PUBLIC_KEYS). GitHub is only the delivery channel: a release whose manifest doesn't
+  verify is ignored, and the downloaded exe must match the manifest's hash and size exactly. Someone
+  who gets into the GitHub account or the build pipeline still can't get an exe installed.
 
-Updates are required by default: until the user installs one, the UI refuses to run features
-(see app.js). A release whose notes contain "[optional]" is offered but not enforced.
+Downgrades and stale releases
+  Only a manifest newer than the running version can be installed, and never one older than the
+  newest manifest this PC has already verified (update_highest_seen), so an old signed release
+  can't be replayed as "the latest".
 
-A running exe can't be overwritten, but Windows lets it be renamed. So the running copy is
-renamed to Nestsweep.exe.old, the new file takes its place, the new copy is started, and the
-.old file is removed once the new copy's window has loaded.
+Mandatory safety updates
+  The highest min_safe_version ever verified is remembered (update_min_safe). While the running
+  version is below it, changes stay locked in the backend (Api._gate), even offline and even after a
+  failed install; scans and undo/recovery features keep working.
+
+Replacing the running copy
+  A running exe can't be overwritten, but Windows lets it be renamed: the running copy becomes
+  Nestsweep.exe.old and the new file takes its place. The old copy is only deleted once the new
+  version has fully started (mark_healthy, called from Api.app_ready). Until then the old process
+  waits in the background (watch_new_version) and puts the previous version back if the new one
+  doesn't start.
+
+Nestsweep.exe.sha256 is still published, but only for copies older than 1.0.5, which can't check
+signatures. This version never uses it.
 """
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
@@ -21,6 +38,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.request
 from pathlib import Path
 
@@ -33,8 +51,26 @@ RELEASE_DOWNLOAD = f"https://github.com/{REPO}/releases/download/"
 ALLOWED_REDIRECT_HOSTS = ("https://github.com/", "https://objects.githubusercontent.com/",
                           "https://release-assets.githubusercontent.com/")
 EXE_ASSET = "Nestsweep.exe"
-SUM_ASSET = "Nestsweep.exe.sha256"
+SUM_ASSET = "Nestsweep.exe.sha256"          # legacy: for pre-1.0.5 copies only
+MANIFEST_ASSET = "Nestsweep.release.json"
+CHANNEL = "stable"
 MAX_EXE_BYTES = 200 * 1024 * 1024
+MIN_EXE_BYTES = 1_000_000
+MAX_MANIFEST_BYTES = 64 * 1024
+HEALTH_TIMEOUT = 180                         # seconds the old copy waits for the new one to start
+
+# Ed25519 public keys allowed to sign releases: {key id: base64 of the raw 32-byte key}.
+# Generate with `python tools/release_sign.py keygen` and paste its output line here.
+# While this is empty no update is ever offered, and the release build refuses to run.
+PUBLIC_KEYS: dict[str, str] = {}
+
+
+class ManifestError(ValueError):
+    """The release manifest is missing, unsigned, signed by an unknown key, or malformed."""
+
+
+class UpdateRequired(RuntimeError):
+    """A mandatory safety update is known and not installed; changes are locked until it is."""
 
 
 def parse_version(tag: str) -> tuple[int, ...] | None:
@@ -42,65 +78,178 @@ def parse_version(tag: str) -> tuple[int, ...] | None:
     return tuple(int(x) for x in m.groups()) if m else None
 
 
+def key_id(public_raw: bytes) -> str:
+    return hashlib.sha256(public_raw).hexdigest()[:16]
+
+
 def _release_file(url: str | None) -> bool:
     # GitHub owner/repo names aren't case-sensitive, so neither is this check.
     return isinstance(url, str) and url.lower().startswith(RELEASE_DOWNLOAD.lower()) and ".." not in url
 
 
+# ---------------------------------------------------------------- downloads
+
+class _CheckedRedirects(urllib.request.HTTPRedirectHandler):
+    """Check every redirect target before it is followed, not just the final address."""
+    def __init__(self, allowed: tuple[str, ...]):
+        super().__init__()
+        self.allowed = allowed
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not newurl.startswith(self.allowed):
+            raise ValueError(f"update download tried to redirect to {newurl}")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def _get(url: str, timeout: float, limit: int) -> bytes:
     if url != LATEST_API and not _release_file(url):
         raise ValueError(f"unexpected update URL {url}")
+    allowed = ("https://api.github.com/",) if url == LATEST_API else ALLOWED_REDIRECT_HOSTS
+    opener = urllib.request.build_opener(_CheckedRedirects(allowed))
     req = urllib.request.Request(url, headers={"User-Agent": f"Nestsweep/{__version__}",
                                                "Accept": "application/vnd.github+json, application/octet-stream"})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        final = r.geturl()
-        if not final.startswith("https://api.github.com/" if url == LATEST_API else ALLOWED_REDIRECT_HOSTS):
-            raise ValueError(f"update download was redirected to {final}")
+    with opener.open(req, timeout=timeout) as r:
+        if not r.geturl().startswith(allowed):
+            raise ValueError(f"update download was redirected to {r.geturl()}")
         data = r.read(limit + 1)
     if len(data) > limit:
         raise ValueError("update download is larger than expected")
     return data
 
 
-def release_info(release: dict, current: str = __version__) -> dict:
-    """Turn a GitHub release JSON object into what the UI needs."""
-    latest = parse_version(release.get("tag_name", ""))
+# ---------------------------------------------------------------- persisted state
+
+class State:
+    """Update facts remembered between launches (in the settings table). Tests pass a dict."""
+    def __init__(self, store: dict | None = None):
+        self.store = store
+
+    def get(self, key, default=None):
+        if self.store is not None:
+            return self.store.get(key, default)
+        return common.setting_get(key, default)
+
+    def set(self, key, value) -> None:
+        if self.store is not None:
+            self.store[key] = value
+        else:
+            common.setting_set(key, value)
+
+    def raise_version(self, key: str, version: str) -> None:
+        """Remember `version` only if it is higher than what is stored (these never go down)."""
+        cur = parse_version(self.get(key) or "")
+        new = parse_version(version)
+        if new and (cur is None or new > cur):
+            self.set(key, ".".join(map(str, new)))
+
+
+# ---------------------------------------------------------------- manifest
+
+def verify_manifest(data: bytes, keys: dict[str, str] | None = None) -> dict:
+    """Check the signature over the manifest's exact payload bytes, then its contents.
+    Returns the payload. Raises ManifestError for anything unexpected."""
+    from cryptography.exceptions import InvalidSignature
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+    keys = PUBLIC_KEYS if keys is None else keys
+    if not keys:
+        raise ManifestError("this copy of Nestsweep has no release key, so it can't verify updates")
+    try:
+        env = json.loads(data)
+        payload_bytes = base64.b64decode(env["payload"], validate=True)
+        sig = base64.b64decode(env["signature"], validate=True)
+        kid = env["key_id"]
+        fmt = env["format"]
+    except (ValueError, KeyError, TypeError) as e:
+        raise ManifestError(f"the release manifest is unreadable ({e})")
+    if fmt != 1:
+        raise ManifestError("the release manifest uses an unknown format")
+    if kid not in keys:
+        raise ManifestError("the release is signed with a key this copy doesn't trust")
+    try:
+        Ed25519PublicKey.from_public_bytes(base64.b64decode(keys[kid])).verify(sig, payload_bytes)
+    except (InvalidSignature, ValueError):
+        raise ManifestError("the release manifest's signature doesn't verify")
+    try:
+        p = json.loads(payload_bytes)
+        exe = p["exe"]
+        ok = (p["format"] == 1 and p["app"] == "nestsweep" and p["channel"] == CHANNEL
+              and parse_version(p["version"]) and p["tag"] == "v" + p["version"]
+              and parse_version(p["min_safe_version"])
+              and parse_version(p["min_safe_version"]) <= parse_version(p["version"])
+              and exe["name"] == EXE_ASSET and re.fullmatch(r"[0-9a-f]{64}", exe["sha256"])
+              and isinstance(exe["size"], int) and MIN_EXE_BYTES < exe["size"] <= MAX_EXE_BYTES
+              and isinstance(p.get("notes", ""), str))
+    except (ValueError, KeyError, TypeError):
+        ok = False
+    if not ok:
+        raise ManifestError("the signed release manifest has unexpected contents")
+    return p
+
+
+def release_info(release: dict, current: str = __version__, fetch=None, state: State | None = None) -> dict:
+    """Turn a GitHub release (plus its signed manifest, fetched with `fetch(url)`) into what the
+    UI needs. Raises ManifestError when the release can't be trusted."""
+    state = state or State()
     cur = parse_version(current)
+    if release.get("draft") or release.get("prerelease"):
+        raise ManifestError("the latest release is a draft or pre-release")
     # Only this repo's own release files count (a release can't point the updater anywhere else).
     assets = {a.get("name"): a.get("browser_download_url") for a in release.get("assets", [])
               if _release_file(a.get("browser_download_url"))}
-    notes = release.get("body") or ""
-    available = bool(latest and cur and latest > cur and not release.get("draft") and not release.get("prerelease")
-                     and assets.get(EXE_ASSET) and assets.get(SUM_ASSET))
+    if not assets.get(MANIFEST_ASSET):
+        raise ManifestError("the latest release isn't signed, so it was ignored")
+    p = verify_manifest((fetch or (lambda u: _get(u, 30, MAX_MANIFEST_BYTES)))(assets[MANIFEST_ASSET]))
+    if p["tag"] != release.get("tag_name"):
+        raise ManifestError("the signed manifest belongs to a different release")
+    if not assets.get(EXE_ASSET):
+        raise ManifestError("the release has no Nestsweep.exe")
+    latest = parse_version(p["version"])
+    seen = parse_version(state.get("update_highest_seen") or "")
+    if seen and latest < seen:
+        raise ManifestError(f"GitHub is offering {p['version']}, older than {'.'.join(map(str, seen))} "
+                            "which this PC has already seen, so it was ignored")
+    state.raise_version("update_highest_seen", p["version"])
+    state.raise_version("update_min_safe", p["min_safe_version"])
+    available = bool(cur and latest > cur)
     return {
         "current": current,
-        "latest": ".".join(map(str, latest)) if latest else None,
+        "latest": p["version"],
         "available": available,
-        "required": available and "[optional]" not in notes.lower(),
-        "notes": notes.replace("[optional]", "").replace("[Optional]", "").strip()[:4000],
+        "required": known_requirement(current, state) is not None,
+        "verified": True,
+        "notes": p.get("notes", "")[:4000],
         "page": release.get("html_url") or f"https://github.com/{REPO}/releases/latest",
-        "exe_url": assets.get(EXE_ASSET),
-        "sum_url": assets.get(SUM_ASSET),
+        "exe_url": assets[EXE_ASSET],
+        "sha256": p["exe"]["sha256"],
+        "size": p["exe"]["size"],
         "can_install": common.FROZEN,
     }
 
 
-def check(timeout: float = 8) -> dict:
-    """Never raises: offline or GitHub trouble just means no update is offered."""
+def known_requirement(current: str = __version__, state: State | None = None) -> str | None:
+    """The minimum safe version this PC knows about, if the running copy is below it."""
+    state = state or State()
+    need = parse_version(state.get("update_min_safe") or "")
+    cur = parse_version(current)
+    return ".".join(map(str, need)) if need and cur and cur < need else None
+
+
+def check(timeout: float = 8, state: State | None = None) -> dict:
+    """Never raises. Offline or an untrustworthy release means nothing new is offered, but a
+    mandatory update this PC already verified stays required."""
+    state = state or State()
     try:
-        return release_info(json.loads(_get(LATEST_API, timeout, 1_000_000)))
+        rel = json.loads(_get(LATEST_API, timeout, 1_000_000))
+        return release_info(rel, __version__, lambda u: _get(u, timeout, MAX_MANIFEST_BYTES), state)
     except Exception as e:
-        return {"current": __version__, "latest": None, "available": False, "required": False, "error": str(e)}
+        need = known_requirement(__version__, state)
+        return {"current": __version__, "latest": need, "available": False, "verified": False,
+                "required": need is not None, "error": str(e),
+                "page": f"https://github.com/{REPO}/releases/latest", "can_install": False}
 
 
 # ---------------------------------------------------------------- verification
-
-def expected_sha256(sum_text: str) -> str:
-    m = re.search(r"\b([0-9a-fA-F]{64})\b", sum_text)
-    if not m:
-        raise ValueError("the release checksum file is unreadable")
-    return m.group(1).lower()
-
 
 def _signer(path: str) -> tuple[str, str]:
     """(status, signer subject) from Windows' own Authenticode check."""
@@ -112,15 +261,14 @@ def _signer(path: str) -> tuple[str, str]:
     return d.get("S", ""), d.get("N", "")
 
 
-def verify(new_exe: Path, sha256: str, current_exe: str | None) -> None:
-    """Raise if the download isn't exactly the published file, or (once releases are signed)
-    isn't signed by the same publisher as the copy that's running."""
-    data_ok = new_exe.stat().st_size > 1_000_000 and new_exe.read_bytes()[:2] == b"MZ"
-    if not data_ok:
-        raise ValueError("the download isn't a Windows program")
-    h = hashlib.sha256(new_exe.read_bytes()).hexdigest()
-    if h != sha256:
-        raise ValueError("the download doesn't match the published checksum, so it wasn't installed")
+def verify(new_exe: Path, sha256: str, size: int, current_exe: str | None) -> None:
+    """Raise unless the file on disk is exactly the exe the signed manifest describes. If the
+    running copy is Authenticode-signed, the new one must be signed by the same publisher too."""
+    data = new_exe.read_bytes()
+    if len(data) != size or data[:2] != b"MZ":
+        raise ValueError("the download isn't the Windows program the release describes")
+    if hashlib.sha256(data).hexdigest() != sha256:
+        raise ValueError("the download doesn't match the signed release, so it wasn't installed")
     if current_exe:
         cur_status, cur_signer = _signer(current_exe)
         if cur_status == "Valid":
@@ -131,9 +279,13 @@ def verify(new_exe: Path, sha256: str, current_exe: str | None) -> None:
 
 # ---------------------------------------------------------------- install
 
+def old_path(exe: Path) -> Path:
+    return exe.with_name(exe.name + ".old")
+
+
 def swap(current_exe: Path, new_exe: Path) -> Path:
-    """Replace the running exe with the new one. Returns the path of the renamed old copy."""
-    old = current_exe.with_name(current_exe.name + ".old")
+    """Replace the running exe with the new one. Returns the path of the kept old copy."""
+    old = old_path(current_exe)
     if old.exists():
         old.unlink()
     os.replace(current_exe, old)          # renaming a running exe is allowed on Windows
@@ -145,35 +297,21 @@ def swap(current_exe: Path, new_exe: Path) -> Path:
     return old
 
 
-def cleanup_old() -> None:
-    """Remove the previous copy left by an update (it was still running at the time). Called once
-    the new copy's window has loaded and talked to Python (Api.app_info), so if the new version
-    can't even start, the old one is still there to put back by hand."""
-    if not common.FROZEN:
-        return
-    old = Path(sys.executable).with_name(Path(sys.executable).name + ".old")
-    try:
-        if old.exists():
-            old.unlink()
-    except OSError:
-        pass
-
-
-def install(info: dict, progress=None) -> str:
+def install(info: dict, progress=None, state: State | None = None) -> str:
     """Download, verify and swap in the new version. Returns the path to start."""
+    state = state or State()
     if not common.FROZEN:
         raise RuntimeError("Running from source: update with git pull instead.")
-    if not info.get("available") or not _release_file(info.get("exe_url")) or not _release_file(info.get("sum_url")):
-        raise RuntimeError("No update is available.")
+    if not (info.get("available") and info.get("verified") and _release_file(info.get("exe_url"))
+            and re.fullmatch(r"[0-9a-f]{64}", str(info.get("sha256") or ""))
+            and isinstance(info.get("size"), int) and MIN_EXE_BYTES < info["size"] <= MAX_EXE_BYTES):
+        raise RuntimeError("No verified update is available.")
     current = Path(sys.executable)
-    if progress:
-        progress("Downloading the checksum")
-    sha = expected_sha256(_get(info["sum_url"], 30, 10_000).decode("utf-8", "replace"))
     if progress:
         progress(f"Downloading Nestsweep {info['latest']}")
     data = _get(info["exe_url"], 300, MAX_EXE_BYTES)
-    if hashlib.sha256(data).hexdigest() != sha:          # check what was downloaded, before it touches disk
-        raise ValueError("the download doesn't match the published checksum, so it wasn't installed")
+    if len(data) != info["size"] or hashlib.sha256(data).hexdigest() != info["sha256"]:
+        raise ValueError("the download doesn't match the signed release, so it wasn't installed")
     # Write next to the running exe so the final swap is a same-folder rename.
     try:
         fd, tmp = tempfile.mkstemp(prefix=".nestsweep-update-", suffix=".exe", dir=current.parent)
@@ -184,26 +322,116 @@ def install(info: dict, progress=None) -> str:
     try:
         with os.fdopen(fd, "wb") as f:
             f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
         if progress:
             progress("Checking the download")
-        verify(tmp_path, sha, str(current))
-        swap(current, tmp_path)
+        verify(tmp_path, info["sha256"], info["size"], str(current))
+        old = swap(current, tmp_path)
     except Exception:
         try:
             tmp_path.unlink()
         except OSError:
             pass
         raise
+    state.set("update_pending", {"from": __version__, "to": info["latest"], "exe": str(current),
+                                 "old": str(old), "time": time.time()})
     return str(current)
 
 
-def relaunch(exe: str) -> None:
+def relaunch(exe: str):
     """Start the new copy with normal rights, even if this copy was running as administrator:
-    Explorer launches it as the signed-in user. The user can choose "Restart as administrator"
-    again if they need it."""
+    Explorer launches it as the signed-in user. Returns the Popen when the process is ours to watch."""
+    common.release_instance_lock()            # the new copy waits for this
     if common.is_admin():
         subprocess.Popen([os.path.join(os.environ.get("SystemRoot") or r"C:\Windows", "explorer.exe"), exe],
                          close_fds=True)
-        return
+        return None
     flags = 0x00000008 | 0x00000200      # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
-    subprocess.Popen([exe], close_fds=True, creationflags=flags, cwd=os.path.dirname(exe))
+    return subprocess.Popen([exe], close_fds=True, creationflags=flags, cwd=os.path.dirname(exe))
+
+
+# ---------------------------------------------------------------- health check and rollback
+
+def health_file() -> Path:
+    return common.APP_DIR / "update-health.json"
+
+
+def _same_path(a: str, b: str) -> bool:
+    return os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
+
+
+def mark_healthy(state: State | None = None, exe: str | None = None) -> None:
+    """Called once this copy has fully started (the UI loaded its data and reached Python).
+    Only now is the previous version's .old copy removed."""
+    state = state or State()
+    exe = exe or sys.executable
+    try:
+        health_file().write_text(json.dumps({"version": __version__, "pid": os.getpid(), "time": time.time()}),
+                                 encoding="utf-8")
+    except OSError:
+        pass
+    if not common.FROZEN and exe == sys.executable:
+        return
+    pending = state.get("update_pending")
+    if pending and not (pending.get("to") == __version__ and _same_path(pending.get("exe", ""), exe)):
+        return                     # some other copy's update is in flight; leave its files alone
+    for leftover in (old_path(Path(exe)), Path(exe).with_name(Path(exe).name + ".failed")):
+        try:
+            if leftover.exists():
+                leftover.unlink()
+        except OSError:
+            pass
+    if pending:
+        state.set("update_pending", None)
+
+
+def _healthy_since(version: str, since: float) -> bool:
+    try:
+        h = json.loads(health_file().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return h.get("version") == version and float(h.get("time", 0)) >= since
+
+
+def watch_new_version(proc=None, state: State | None = None, timeout: float = HEALTH_TIMEOUT,
+                      sleep=time.sleep, now=time.time) -> str:
+    """Run by the old process after its window has closed. Returns "ok" once the new version
+    reports healthy, or puts the previous version back and returns "rolled_back"."""
+    state = state or State()
+    pending = state.get("update_pending")
+    if not pending:
+        return "ok"
+    deadline = now() + timeout
+    while now() < deadline:
+        if _healthy_since(pending["to"], pending["time"]):
+            return "ok"
+        if proc is not None and proc.poll() is not None and not _healthy_since(pending["to"], pending["time"]):
+            break                 # the new copy exited without ever starting properly
+        sleep(1)
+    rollback(pending, proc, state)
+    return "rolled_back"
+
+
+def rollback(pending: dict, proc=None, state: State | None = None, launch=True) -> None:
+    """Put the kept previous version back in place and start it."""
+    state = state or State()
+    cur, old = Path(pending["exe"]), Path(pending["old"])
+    if proc is not None and proc.poll() is None:
+        common.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], timeout=30)
+    if not old.exists():
+        state.set("update_pending", None)
+        return                   # nothing to put back (removed by hand)
+    failed = cur.with_name(cur.name + ".failed")
+    try:
+        if failed.exists():
+            failed.unlink()
+    except OSError:
+        pass
+    if cur.exists():
+        os.replace(cur, failed)  # works even if the broken copy is somehow still running
+    os.replace(old, cur)
+    state.set("update_failed", {"version": pending["to"], "time": time.time()})
+    state.set("update_pending", None)
+    if launch:
+        relaunch(str(cur))

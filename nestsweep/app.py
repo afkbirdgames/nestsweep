@@ -40,7 +40,14 @@ def main() -> None:
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("Nestsweep.App")
     except Exception:
         pass
-    api = Api()           # the previous version's .old copy is removed once the UI loads (Api.app_info)
+    if not common.acquire_instance_lock():
+        try:
+            ctypes.windll.user32.MessageBoxW(None, "Nestsweep is already open. Switch to its window to keep going.",
+                                             "Nestsweep", 0x40)
+        except Exception:
+            pass
+        return
+    api = Api()           # the previous version's .old copy is removed once the UI has fully loaded (Api.app_ready)
     title = "Nestsweep" + (" (Administrator)" if common.is_admin() else "")
     window = webview.create_window(
         title, url=str(UI_DIR / "index.html"), js_api=api,
@@ -49,6 +56,9 @@ def main() -> None:
     window.events.shown += lambda: _dark_title_bar(window)
     webview.start(gui="edgechromium", debug="--debug" in sys.argv, private_mode=False,
                   storage_path=str(common.APP_DIR / "webview"))
+    common.release_instance_lock()
+    if api.after_close:   # after an update: wait for the new version to start, or put this one back
+        api.after_close()
 
 
 if __name__ == "__main__":

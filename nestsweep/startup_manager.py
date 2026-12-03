@@ -222,6 +222,41 @@ def scan() -> list[StartupItem]:
 _TASK_LOOKUP = "Get-ScheduledTask | Where-Object { $_.TaskPath -eq $env:NS_PATH -and $_.TaskName -eq $env:NS_NAME }"
 
 
+def is_enabled_now(item: StartupItem) -> bool:
+    """Read the entry's state from Windows now (Sleep records this, not the state at scan time)."""
+    d = item.detail or {}
+    kind = d.get("kind")
+    if kind in ("reg", "file"):
+        return _approved_state(d["hive"], d["approved"], d["value"]) if d.get("approved") else True
+    if kind == "task":
+        safety.check_task_ref(d["path"], d["name"])
+        rows = common.powershell_json(f"@({_TASK_LOOKUP}) | ForEach-Object {{ [pscustomobject]@{{ S = [string]$_.State }} }}",
+                                      args={"path": d["path"], "name": d["name"]})
+        if len(rows) != 1:
+            raise RuntimeError("task not found")
+        return rows[0]["S"] != "Disabled"
+    raise ValueError(f"cannot read the state of {item.item_type}")
+
+
+def disabled_by_nestsweep(item: StartupItem) -> bool:
+    """Was this entry last switched off by Nestsweep? (Switching it back on is then an undo,
+    which stays allowed while a required safety update is pending.)"""
+    d = item.detail or {}
+    if d.get("kind") == "service":
+        return bool(common.journal_open("startup_manager", "svc:" + d["service"]))
+    with common.db() as c:
+        r = c.execute("SELECT action FROM journal WHERE feature='startup_manager' AND subject=? ORDER BY id DESC LIMIT 1",
+                      (item.id,)).fetchone()
+    return bool(r) and r["action"] == "disable"
+
+
+def needs_care(item: StartupItem) -> bool:
+    """Switching this off could remove protection or a way to use the PC (security, VPN, audio,
+    input and accessibility helpers), so the UI explains that and asks first."""
+    return safety.is_sensitive_program(item.name, item.publisher, "") or \
+        safety.is_sensitive_program(item.command, "", "")
+
+
 def exists(item: StartupItem) -> bool:
     """Is the entry still there? (Used when waking a program whose entry may have been removed.)"""
     d = item.detail or {}
@@ -260,18 +295,24 @@ def set_enabled(item: StartupItem, enable: bool) -> None:
             winreg.HKEY_LOCAL_MACHINE, f"SYSTEM\\CurrentControlSet\\Services\\{svc}").items()}
         if safety.is_critical_service(svc, v):
             raise PermissionError("Windows and security services can't be changed here")
+        rows = common.journal_open("startup_manager", "svc:" + svc)
         if enable:
-            rows = common.journal_open("startup_manager", "svc:" + svc)
             # Back to what it was before we turned it off; if we never changed it, Manual (3)
             # rather than Automatic, so a service someone else disabled isn't forced on at boot.
             start = __import__("json").loads(rows[0]["data"])["start"] if rows else 3
-            for r in rows:
-                common.journal_mark_reverted(r["id"])
         else:
-            common.journal_add("startup_manager", "svc:" + svc, "disable", {"start": d["start"]})
+            # The record is written before the change, so it survives a crash right after it.
+            live = v.get("Start")
+            if not rows:
+                common.journal_add("startup_manager", "svc:" + svc, "disable", {"start": live if live in (2, 3, 4) else d["start"]})
             start = 3   # demand start: stops auto-start without breaking apps that start it on demand
         with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, f"SYSTEM\\CurrentControlSet\\Services\\{svc}", 0, winreg.KEY_SET_VALUE) as k:
             winreg.SetValueEx(k, "Start", 0, winreg.REG_DWORD, start)
+        if common.reg_get(winreg.HKEY_LOCAL_MACHINE, f"SYSTEM\\CurrentControlSet\\Services\\{svc}", "Start") != start:
+            raise OSError("Windows didn't keep the service's start setting")
+        if enable:
+            for r in rows:                    # only now that the change has really been made
+                common.journal_mark_reverted(r["id"])
     elif kind == "verb":
         hive, path = _class_key(d["class"], f"shell\\{d['verb']}") or (None, None)
         if hive is None:

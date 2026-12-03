@@ -49,8 +49,75 @@ HIVE_NAMES = {v: k for k, v in HIVES.items()}
 def is_admin() -> bool:
     try:
         return bool(ctypes.windll.shell32.IsUserAnAdmin())
-    except OSError:
+    except (OSError, AttributeError):
         return False
+
+
+def elevated_as_other_user() -> bool:
+    """True when this process runs as a different account from the person signed in to this
+    session (UAC asked for another administrator's password). Per-user changes would then land
+    in that administrator's profile, not the signed-in user's."""
+    try:
+        from ctypes import wintypes
+        buf, n = ctypes.c_wchar_p(), wintypes.DWORD()
+        wts = ctypes.windll.wtsapi32
+        if not wts.WTSQuerySessionInformationW(None, wintypes.DWORD(0xFFFFFFFF), 5, ctypes.byref(buf), ctypes.byref(n)):
+            return False                       # WTSUserName = 5, WTS_CURRENT_SESSION = -1
+        session_user = buf.value or ""
+        wts.WTSFreeMemory(buf)
+        me = ctypes.create_unicode_buffer(257)
+        size = wintypes.DWORD(257)
+        if not ctypes.windll.advapi32.GetUserNameW(me, ctypes.byref(size)):
+            return False
+        return bool(session_user) and session_user.lower() != me.value.lower()
+    except (OSError, AttributeError):
+        return False
+
+
+# ---------------------------------------------------------------- one copy at a time
+
+_INSTANCE = None
+_INSTANCE_NAME = "Local\\Nestsweep.SingleInstance"
+
+
+def acquire_instance_lock(wait: float = 20.0) -> bool:
+    """Only one Nestsweep runs per session, so two copies can't change the same service, task or
+    file, or update the exe, at the same time. Waits up to `wait` seconds (a copy restarting as
+    administrator, or after an update, briefly overlaps the old one)."""
+    global _INSTANCE
+    if _INSTANCE is not None:
+        return True
+    k = _kernel32()
+    deadline = time.time() + wait
+    while True:
+        h = k.CreateMutexW(None, False, _INSTANCE_NAME)
+        err = ctypes.get_last_error()
+        if h and err != 183:                   # ERROR_ALREADY_EXISTS
+            _INSTANCE = h
+            return True
+        if h:
+            k.CloseHandle(h)
+        if time.time() >= deadline:          # NULL with access denied: another account's copy holds it
+            return False
+        time.sleep(0.25)
+
+
+def release_instance_lock() -> None:
+    global _INSTANCE
+    if _INSTANCE is not None:
+        try:
+            _kernel32().CloseHandle(_INSTANCE)
+        except (OSError, AttributeError):
+            pass
+        _INSTANCE = None
+
+
+def _kernel32():
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.CreateMutexW.restype = ctypes.c_void_p
+    k.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p]
+    k.CloseHandle.argtypes = [ctypes.c_void_p]
+    return k
 
 
 def relaunch_as_admin(extra_args: list[str] | None = None) -> bool:
@@ -84,7 +151,7 @@ def run(cmd: list[str], timeout: int = 600, check: bool = False, env: dict | Non
     )
 
 
-_SYSTEM_TOOLS = {"powershell", "reg", "sc", "pnputil", "ipconfig", "tasklist", "icacls", "schtasks"}
+_SYSTEM_TOOLS = {"powershell", "reg", "sc", "pnputil", "ipconfig", "tasklist", "icacls", "schtasks", "taskkill"}
 
 
 def powershell(script: str, timeout: int = 600, args: dict | None = None, strict: bool = False) -> str:
@@ -170,6 +237,18 @@ def reg_key_exists(root: int, sub: str, view: int = 0) -> bool:
         return False
 
 
+def reg_key_state(root: int, sub: str, view: int = 0) -> str:
+    """"present", "absent" or "unknown" (access denied or any other error). Use this where
+    "absent" leads to something destructive, so an unreadable key is never taken as gone."""
+    try:
+        winreg.CloseKey(winreg.OpenKey(root, sub, 0, winreg.KEY_READ | view))
+        return "present"
+    except FileNotFoundError:
+        return "absent"
+    except OSError:
+        return "unknown"
+
+
 def reg_export(path: str, tag: str, view: int = 0) -> Path | None:
     """Export a key to a unique .reg file before it is modified. Returns None if the export
     failed, and callers must then leave the key alone."""
@@ -210,8 +289,9 @@ CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);
 
 @contextmanager
 def db():
-    con = sqlite3.connect(DB_PATH)
+    con = sqlite3.connect(DB_PATH, timeout=30)
     con.row_factory = sqlite3.Row
+    con.execute("PRAGMA synchronous=FULL")     # a committed recovery record survives a power cut
     con.executescript(SCHEMA)
     try:
         yield con
@@ -220,10 +300,22 @@ def db():
         con.close()
 
 
-def journal_add(feature: str, subject: str, action: str, data: dict) -> None:
+def journal_add(feature: str, subject: str, action: str, data: dict) -> int:
+    """Committed to disk before this returns (a write-ahead record for changes made after it)."""
     with db() as c:
-        c.execute("INSERT INTO journal (feature, subject, action, data) VALUES (?,?,?,?)",
-                  (feature, subject, action, json.dumps(data)))
+        cur = c.execute("INSERT INTO journal (feature, subject, action, data) VALUES (?,?,?,?)",
+                        (feature, subject, action, json.dumps(data)))
+        return cur.lastrowid
+
+
+def journal_note(row_id: int, extra: dict) -> None:
+    """Merge extra facts into an existing row's data (e.g. how many parts were actually changed)."""
+    with db() as c:
+        r = c.execute("SELECT data FROM journal WHERE id=?", (row_id,)).fetchone()
+        if r:
+            d = json.loads(r["data"])
+            d.update(extra)
+            c.execute("UPDATE journal SET data=? WHERE id=?", (json.dumps(d), row_id))
 
 
 def journal_open(feature: str, subject: str | None = None) -> list[sqlite3.Row]:

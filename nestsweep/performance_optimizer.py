@@ -99,25 +99,40 @@ def scan() -> list[Program]:
 
 # ---------------------------------------------------------------- sleep / wake
 
-def _disable_entry(e: Entry) -> dict:
+def _service_start(name: str):
+    return common.reg_get(winreg.HKEY_LOCAL_MACHINE, f"{SVC}\\{name}", "Start")
+
+
+def _capture(e: Entry) -> dict:
+    """The part's live state right now (not the state cached at scan time)."""
     if e.entry_type == "service":
-        orig = {"origStartType": e.detail["start"], "origRunning": _service_running(e.name)}
+        start = _service_start(e.name)
+        if start not in (2, 3, 4):
+            raise RuntimeError("the service changed since the scan")
+        return {"origStartType": start, "origRunning": _service_running(e.name)}
+    item = startup_manager.StartupItem(**e.detail["item"])
+    return {"origEnabled": startup_manager.is_enabled_now(item)}
+
+
+def _disable_entry(e: Entry, orig: dict) -> None:
+    if e.entry_type == "service":
         with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, f"{SVC}\\{e.name}", 0, winreg.KEY_SET_VALUE) as k:
             winreg.SetValueEx(k, "Start", 0, winreg.REG_DWORD, 4)
         if orig["origRunning"]:
-            common.run(["sc", "stop", e.name])
-        return orig
-    item = startup_manager.StartupItem(**e.detail["item"])
-    orig = {"origEnabled": item.enabled}
-    if item.enabled:
-        startup_manager.set_enabled(item, False)
-    return orig
+            cp = common.run(["sc", "stop", e.name])
+            if cp.returncode not in (0, 1062):          # 1062: already stopped
+                raise RuntimeError(f"disabled, but Windows couldn't stop it now ({cp.returncode}); "
+                                   "it won't start again after a restart")
+        return
+    if orig["origEnabled"]:
+        startup_manager.set_enabled(startup_manager.StartupItem(**e.detail["item"]), False)
 
 
 def _restore_entry(e: Entry, orig: dict) -> None:
     """Put one part back. A part that no longer exists (program uninstalled while asleep) counts
     as restored. Services are re-checked first: the journal lives in the user's profile, so a
-    tampered row must never be able to change a Windows or security service."""
+    tampered row must never be able to change a Windows or security service. Raises unless the
+    part is verifiably back."""
     if e.entry_type == "service":
         key = f"{SVC}\\{e.name}"
         v = {k: val for k, (val, _) in common.reg_values(winreg.HKEY_LOCAL_MACHINE, key).items()}
@@ -127,8 +142,12 @@ def _restore_entry(e: Entry, orig: dict) -> None:
             raise PermissionError("protected service; left unchanged")
         with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, key, 0, winreg.KEY_SET_VALUE) as k:
             winreg.SetValueEx(k, "Start", 0, winreg.REG_DWORD, orig["origStartType"])
+        if _service_start(e.name) != orig["origStartType"]:
+            raise RuntimeError("Windows didn't keep the service's start setting")
         if orig.get("origRunning"):
-            common.run(["sc", "start", e.name])
+            cp = common.run(["sc", "start", e.name])
+            if cp.returncode not in (0, 1056):        # 1056: already running
+                raise RuntimeError(f"its setting is back, but it didn't start ({cp.returncode})")
     elif orig.get("origEnabled"):
         item = startup_manager.StartupItem(**e.detail["item"])
         try:
@@ -140,20 +159,32 @@ def _restore_entry(e: Entry, orig: dict) -> None:
 
 
 def sleep(program: Program) -> dict:
+    """The journal row (with every part's original state) is written *before* anything changes,
+    so a crash or power cut halfway through still leaves Wake a complete record to restore from.
+    Restoring a part that was never actually changed puts it back to the state it already has."""
     if not common.is_admin():
         raise PermissionError("Sleep mode changes services and machine-wide settings, so it needs administrator rights.")
     if program.state != "found":
         raise ValueError(f"{program.name} is already asleep or ignored")
-    done = []
+    plan, failed = [], []
     for e in program.entries:
         try:
-            done.append({"entry": asdict(e), "orig": _disable_entry(e)})
+            plan.append({"entry": asdict(e), "orig": _capture(e)})
         except Exception as ex:
-            done.append({"entry": asdict(e), "orig": None, "error": str(ex)})
-    common.journal_add("performance_optimizer", program.id, "sleep",
-                       {"name": program.name, "entries": [d["entry"] for d in done], "orig": done})
-    return {"disabled": sum(1 for d in done if d["orig"] is not None),
-            "failed": [f'{d["entry"]["name"]}: {d["error"]}' for d in done if d.get("error")]}
+            failed.append(f"{e.name}: {ex}")
+    if not plan:
+        return {"disabled": 0, "failed": failed}
+    row = common.journal_add("performance_optimizer", program.id, "sleep",
+                             {"name": program.name, "entries": [d["entry"] for d in plan], "orig": plan})
+    done = 0
+    for d in plan:
+        try:
+            _disable_entry(Entry(**d["entry"]), d["orig"])
+            done += 1
+        except Exception as ex:
+            failed.append(f'{d["entry"]["name"]}: {ex}')
+    common.journal_note(row, {"applied": done})
+    return {"disabled": done, "failed": failed}
 
 
 def wake(program_id: str) -> dict:

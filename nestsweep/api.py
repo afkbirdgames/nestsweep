@@ -4,6 +4,13 @@ pywebview exposes every public method of `Api` to JavaScript as
 `window.pywebview.api.<name>(...)`, each returning a Promise. Calls run on their own
 thread, so long scans don't freeze the window. Every method returns plain JSON:
 `{"ok": true, "data": ...}` or `{"ok": false, "error": "...", "kind": "PermissionError"}`.
+
+Changes to the PC go through @_changes, enforced here rather than only in the UI:
+  * A known mandatory safety update locks every change except undo/recovery (waking programs,
+    restoring a driver backup, switching back on what Nestsweep switched off, putting quarantined
+    leftovers back). Before the first change of a session the update check is finished first, so
+    a slow connection can't let a change slip through before the answer arrives.
+  * One change at a time: a second one is refused while the first is still running.
 """
 from __future__ import annotations
 
@@ -14,11 +21,18 @@ import shutil
 import threading
 import time
 import traceback
+import uuid
+from pathlib import Path
 
-from . import __version__, common, custom_clean, driver_updater, performance_optimizer as po, software_updater, \
-    startup_manager, uninstaller, updater
+from . import __version__, common, custom_clean, driver_updater, performance_optimizer as po, quarantine, \
+    software_updater, startup_manager, uninstaller, updater, windows_update
 
 GITHUB_URL = "https://github.com/afkbirdgames/nestsweep"
+PLAN_LIFETIME = 15 * 60        # an approved cleanup plan must be used within 15 minutes
+
+
+class BusyError(RuntimeError):
+    pass
 
 
 def _endpoint(fn):
@@ -32,13 +46,32 @@ def _endpoint(fn):
     return wrapper
 
 
+def _changes(recovery: bool = False):
+    """Mark an endpoint that changes the PC. See the module docstring."""
+    def deco(fn):
+        @functools.wraps(fn)
+        def wrapper(self, *args, **kwargs):
+            self._gate(recovery)
+            if not self._change_lock.acquire(blocking=False):
+                raise BusyError("Nestsweep is still finishing another change. Try again when it's done.")
+            try:
+                return fn(self, *args, **kwargs)
+            finally:
+                self._change_lock.release()
+        wrapper._changes = "recovery" if recovery else "change"
+        return wrapper
+    return deco
+
+
 class Api:
     def __init__(self):
         self._window = None
-        self._lock = threading.Lock()
+        self._change_lock = threading.Lock()
         self._update: dict | None = None
         self._update_lock = threading.Lock()
-        self._old_cleaned = False
+        self._ready = False
+        self._plans: dict[str, dict] = {}
+        self.after_close = None          # run by app.main once the window has closed (update watch)
         self._cache: dict[str, dict] = {"un": {}, "lo": {}, "po": {}, "sm": {}, "su": {}, "du": {}}
         self._counts: dict[str, int | None] = {"startup_enabled": None, "updates": None, "asleep": None, "drivers": None}
 
@@ -60,28 +93,61 @@ class Api:
 
     @_endpoint
     def app_info(self):
-        if not self._old_cleaned:          # the UI loaded and reached Python: this version works
-            self._old_cleaned = True
-            updater.cleanup_old()
+        failed = common.setting_get("update_failed")
+        if failed:
+            common.setting_set("update_failed", None)       # shown once
         return {"name": "Nestsweep", "version": __version__, "admin": common.is_admin(),
+                "other_user": common.is_admin() and common.elevated_as_other_user(),
                 "data_dir": str(common.APP_DIR), "backup_dir": str(common.BACKUP_DIR),
-                "frozen": common.FROZEN, "github": GITHUB_URL}
+                "frozen": common.FROZEN, "github": GITHUB_URL, "update_failed": failed}
 
-    # ------------------------------------------------------------- self-update
+    @_endpoint
+    def app_ready(self):
+        """The UI has fully started (data loaded, page drawn). Only now does this version count as
+        working: the previous version's kept copy is removed and a waiting old copy stands down."""
+        if not self._ready:
+            self._ready = True
+            updater.mark_healthy()
+        return True
+
+    # ------------------------------------------------------------- self-update and the safety gate
+
+    def _update_info(self, refresh: bool = False) -> dict:
+        with self._update_lock:
+            if refresh or self._update is None:
+                self._update = updater.check()
+            return self._update
+
+    def _gate(self, recovery: bool) -> None:
+        if recovery or not common.FROZEN:     # from source: developers update with git
+            return
+        info = self._update_info()
+        if info.get("required"):
+            raise updater.UpdateRequired(
+                f"Nestsweep {info.get('latest') or 'update'} is a required safety update. Install it to use this "
+                "feature; scans and undo (waking programs, restoring backups) still work.")
 
     @_endpoint
     def update_status(self, refresh: bool = False):
         """Latest-release check, done once per launch unless refresh is asked for."""
-        with self._update_lock:
-            if refresh or self._update is None:
-                self._update = updater.check()
-        return {k: v for k, v in self._update.items() if k not in ("exe_url", "sum_url")}
+        info = self._update_info(refresh)
+        return {k: v for k, v in info.items() if k not in ("exe_url", "sha256")}
 
     @_endpoint
     def update_install(self):
-        info = self._update or updater.check()
-        exe = updater.install(info, progress=lambda m: self._progress("update", m))
-        updater.relaunch(exe)
+        with self._update_lock:
+            info = self._update if self._update and self._update.get("available") else updater.check()
+            self._update = info
+        if not self._change_lock.acquire(blocking=False):
+            raise BusyError("Wait for the current change to finish, then update.")
+        try:
+            exe = updater.install(info, progress=lambda m: self._progress("update", m))
+        finally:
+            self._change_lock.release()
+        proc = updater.relaunch(exe)
+        # This process stays alive (window closed) until the new version reports it started,
+        # and puts this version back if it doesn't.
+        self.after_close = lambda: updater.watch_new_version(proc)
         threading.Timer(0.5, lambda: self._window and self._window.destroy()).start()
         return True
 
@@ -102,6 +168,21 @@ class Api:
             raise FileNotFoundError("Nothing has been backed up there yet.")
         os.startfile(str(target))
         return True
+
+    @_endpoint
+    def licenses(self):
+        """Nestsweep's license and the third-party notices bundled into the exe (see nestsweep.spec)."""
+        here = Path(__file__).resolve().parent
+        out = []
+        for name in ("LICENSE", "THIRD_PARTY_NOTICES.md", "THIRD_PARTY_LICENSES.txt"):
+            for folder in (here, here.parent, here.parent / "generated"):
+                f = folder / name
+                if f.is_file():
+                    out.append(f.read_text(encoding="utf-8", errors="replace"))
+                    break
+            else:
+                raise FileNotFoundError(f"{name} is missing from this build")
+        return "\n\n".join(out)
 
     @_endpoint
     def open_url(self, url: str):
@@ -136,6 +217,7 @@ class Api:
 
     @_endpoint
     def cc_analyse(self, ids: list[str]):
+        """Scan and return a plan: exactly these items, identified, are what Clean may delete."""
         if not ids:
             raise ValueError("Pick at least one category to analyze.")
 
@@ -144,7 +226,12 @@ class Api:
         findings = custom_clean.analyse(ids, progress=prog)
         summ = custom_clean.summarize(findings)
         total = sum(s["bytes"] for s in summ.values())
-        result = {"rules": summ, "total_bytes": total, "total_items": sum(s["items"] for s in summ.values()),
+        plan = uuid.uuid4().hex
+        now = time.time()
+        self._plans = {k: v for k, v in self._plans.items() if now - v["time"] < PLAN_LIFETIME}
+        self._plans[plan] = {"findings": findings, "ids": list(ids), "time": now}
+        result = {"plan": plan, "ids": list(ids), "rules": summ, "total_bytes": total,
+                  "total_items": sum(s["items"] for s in summ.values()),
                   "blockers": custom_clean.running_blockers(ids), "time": time.strftime("%Y-%m-%d %H:%M:%S")}
         common.setting_set("last_analysis", {"bytes": total, "time": result["time"]})
         return result
@@ -154,17 +241,34 @@ class Api:
         return custom_clean.running_blockers(ids)
 
     @_endpoint
-    def cc_clean(self, ids: list[str]):
-        """Re-analyse right before deleting, so nothing is removed that wasn't just measured."""
+    @_changes()
+    def cc_clean(self, plan: str, ids: list[str]):
+        """Delete only what the approved plan lists, for the approved categories. Nothing is
+        re-scanned: a file created after the scan is never touched, and each planned item is
+        checked to be the very same, unchanged object right before it is deleted."""
+        p = self._plans.pop(plan, None) if isinstance(plan, str) else None
+        if p is None or time.time() - p["time"] > PLAN_LIFETIME:
+            raise custom_clean.ChangedError("That cleanup preview has expired. Analyze again, then clean.")
+        ids = [i for i in (ids or []) if i in p["ids"]]
         if not ids:
             raise ValueError("Pick at least one category to clean.")
-        with self._lock:
-            self._progress("cleanup", "Measuring what will be removed", 0)
-            findings = custom_clean.analyse(ids)
-            stats = custom_clean.clean(findings, progress=lambda i, n, t: self._progress(
-                "cleanup", f"Removing {os.path.basename(t) or t}", i / max(n, 1)))
+        blocked = set(custom_clean.running_blockers(ids))        # can only remove categories, never add
+        findings = [f for f in p["findings"] if f.rule_id in ids and f.rule_id not in blocked]
+        stats = custom_clean.clean(findings, progress=lambda i, n, t: self._progress(
+            "cleanup", f"Removing {os.path.basename(t) or t}", i / max(n, 1)))
+        stats["skipped_rules"] = sorted(blocked)
         common.setting_set("last_analysis", {"bytes": 0, "time": time.strftime("%Y-%m-%d %H:%M:%S")})
         return stats
+
+    @_endpoint
+    def rb_info(self):
+        return custom_clean.recycle_bin_info()
+
+    @_endpoint
+    @_changes()
+    def rb_empty(self, items: int, size: int):
+        """Its own operation, never part of a bulk cleanup; only empties what the user saw."""
+        return custom_clean.empty_recycle_bin(int(items), int(size))
 
     # ------------------------------------------------------------- uninstaller
 
@@ -178,12 +282,13 @@ class Api:
                  "per_user": s.reg_path.startswith("HKCU")} for s in items]
 
     @_endpoint
+    @_changes()
     def un_uninstall(self, ids: list[str]):
-        """Run each uninstaller. Leftovers are only looked for when the program is really gone,
-        so cancelling a vendor uninstaller never leads to its files being swept."""
+        """Run each uninstaller. Leftovers are only looked for when the uninstaller reported
+        success and the program is verifiably gone, so a cancelled, failed or still-running
+        uninstall never leads to its files being swept."""
         leftovers, kept = [], []
         self._cache["lo"] = {}
-        everything = list(self._cache["un"].values())
         for n, sid in enumerate(ids):
             sw = self._cache["un"].get(sid)
             if sw is None:
@@ -191,15 +296,17 @@ class Api:
                 continue
             self._progress("uninstaller", f"Waiting for the {sw.name} uninstaller to finish", n / len(ids))
             try:
-                uninstaller.run_uninstaller(sw)
+                result = uninstaller.run_uninstaller(sw)
             except Exception as e:
                 kept.append(f"{sw.name}: {e}")
                 continue
-            if uninstaller.still_installed(sw):
-                kept.append(f"{sw.name} is still installed (the uninstaller was cancelled or didn't finish)")
+            why = uninstaller.outcome(sw, result)
+            if why:
+                kept.append(why)
                 continue
             self._progress("uninstaller", f"Looking for anything {sw.name} left behind", (n + 0.5) / len(ids))
             try:
+                everything = uninstaller.scan(include_store_apps=False)    # fresh: earlier uninstalls changed it
                 found = uninstaller.find_leftovers(sw, everything)
             except Exception as e:
                 kept.append(f"{sw.name} was uninstalled, but leftovers couldn't be checked: {e}")
@@ -213,9 +320,25 @@ class Api:
         return {"leftovers": leftovers, "kept": kept}
 
     @_endpoint
+    @_changes()
     def un_remove_leftovers(self, ids: list[str]):
         picks = [self._cache["lo"][i] for i in ids if i in self._cache["lo"]]
         return uninstaller.remove_leftovers(picks)
+
+    @_endpoint
+    def qu_list(self):
+        return quarantine.list_items()
+
+    @_endpoint
+    @_changes(recovery=True)
+    def qu_restore(self, entry_id: str):
+        return quarantine.restore(entry_id)
+
+    @_endpoint
+    @_changes()
+    def qu_purge(self, entry_id: str):
+        quarantine.purge(entry_id)
+        return True
 
     # ------------------------------------------------------------- performance (sleep mode)
 
@@ -231,6 +354,7 @@ class Api:
         return [self._po_json(p) for p in progs]
 
     @_endpoint
+    @_changes()
     def po_sleep(self, ids: list[str]):
         res = []
         for pid in ids:
@@ -242,6 +366,7 @@ class Api:
                 "failed": [f for r in res for f in r["failed"]]}
 
     @_endpoint
+    @_changes(recovery=True)
     def po_wake(self, ids: list[str]):
         out = {"restored": 0, "failed": []}
         for pid in ids:
@@ -251,6 +376,7 @@ class Api:
         return out
 
     @_endpoint
+    @_changes(recovery=True)
     def po_wake_all(self):
         return po.revert_all()
 
@@ -268,14 +394,28 @@ class Api:
         self._cache["sm"] = {i.id: i for i in items}
         self._counts["startup_enabled"] = sum(1 for i in items if i.item_type == "startup_app" and i.enabled)
         return [{"id": i.id, "type": i.item_type, "name": i.name, "command": i.command, "publisher": i.publisher,
-                 "location": i.location, "enabled": i.enabled, "can_toggle": i.can_toggle} for i in items]
+                 "location": i.location, "enabled": i.enabled, "can_toggle": i.can_toggle,
+                 "care": i.item_type != "error" and startup_manager.needs_care(i)} for i in items]
 
     @_endpoint
-    def sm_set_enabled(self, item_id: str, on: bool):
+    def sm_set_enabled(self, item_id: str, on: bool, confirmed: bool = False):
+        """Switching back on something Nestsweep switched off is an undo and stays allowed under a
+        required update; anything else is a change. Switching off a security, audio, input or
+        accessibility helper needs the user's explicit confirmation."""
         item = self._cache["sm"][item_id]
-        startup_manager.set_enabled(item, on)
-        item.enabled = on
-        return True
+        undo = bool(on) and startup_manager.disabled_by_nestsweep(item)
+        if not on and startup_manager.needs_care(item) and not confirmed:
+            raise PermissionError(f"Switching off {item.name} could turn off protection, sound, input or "
+                                  "accessibility. Confirm to continue.")
+        return self._sm_toggle(item, bool(on), recovery=undo)
+
+    def _sm_toggle(self, item, on: bool, recovery: bool):
+        @_changes(recovery=recovery)
+        def run(self):
+            startup_manager.set_enabled(item, on)
+            item.enabled = on
+            return True
+        return run(self)
 
     # ------------------------------------------------------------- software updates
 
@@ -289,13 +429,19 @@ class Api:
         items, problems = [], []
         if software_updater.winget_available():
             self._progress("updates", "Asking winget which apps have newer versions")
-            items += software_updater.scan_apps()
+            try:
+                items += software_updater.scan_apps()
+            except Exception as e:           # never shown as "everything is up to date"
+                problems.append(f"App updates couldn't be checked: {e}")
         else:
             problems.append("winget (App Installer) isn't installed, so only Windows patches were checked.")
         if include_patches:
             self._progress("updates", "Checking Windows Update for missing patches")
             try:
                 items += software_updater.scan_patches()
+                if windows_update.managed_by_organization():
+                    problems.append("Windows Update on this PC is managed by an organization's server, so the "
+                                    "patch list comes from there.")
             except Exception as e:
                 problems.append(f"Windows Update couldn't be checked: {e}")
         items = [p for p in items if not p.ignored]
@@ -304,6 +450,7 @@ class Api:
         return {"items": [self._su_json(p) for p in items], "notes": problems}
 
     @_endpoint
+    @_changes()
     def su_update(self, ids: list[str]):
         picks = [self._cache["su"][i] for i in ids if i in self._cache["su"]]
         res = software_updater.update(picks, progress=lambda i, n, name: self._progress(
@@ -325,22 +472,26 @@ class Api:
                 "problem_text": driver_updater.problem_text(d.problem_code),
                 "attention": bool(d.update) or driver_updater.needs_attention(d.problem_code),
                 "update": {"title": u.get("Title", ""), "date": (u.get("DriverVerDate") or "")[:10]} if d.update else None,
-                "backups": list(d.backups), "can_backup": d.inf_name.lower().startswith("oem")}
+                "backups": list(d.backups), "can_backup": d.inf_name.lower().startswith("oem"),
+                "affected": [self._cache["du"][a].name if a in self._cache["du"] else a for a in d.affected]}
 
     @_endpoint
     def du_scan(self):
-        devs = driver_updater.scan(progress=lambda m: self._progress("drivers", m))
+        notes: list[str] = []
+        devs = driver_updater.scan(progress=lambda m: self._progress("drivers", m), notes=notes)
         self._cache["du"] = {d.id: d for d in devs}
         self._counts["drivers"] = sum(1 for d in devs if d.update or driver_updater.needs_attention(d.problem_code))
-        return [self._du_json(d) for d in devs]
+        return {"devices": [self._du_json(d) for d in devs], "notes": notes}
 
     @_endpoint
+    @_changes()
     def du_update(self, ids: list[str], restore_point: bool = True):
         """restore_point=False is only sent after the user saw a RestorePointError and chose to go on."""
         picks = [self._cache["du"][i] for i in ids if i in self._cache["du"] and self._cache["du"][i].update]
         return driver_updater.update(picks, restore_point, progress=lambda m: self._progress("drivers", m))
 
     @_endpoint
+    @_changes(recovery=True)            # makes a backup; changes nothing that needs undoing
     def du_backup(self, ids: list[str]):
         made = []
         for i in ids:
@@ -354,5 +505,6 @@ class Api:
         return made
 
     @_endpoint
+    @_changes(recovery=True)
     def du_restore(self, item_id: str, file_name: str):
         return driver_updater.restore(self._cache["du"][item_id], file_name)

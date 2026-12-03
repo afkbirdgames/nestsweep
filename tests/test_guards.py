@@ -36,10 +36,12 @@ class RecycleTest(unittest.TestCase):
 
 
 class CleanupDefaultsTest(unittest.TestCase):
-    def test_recycle_bin_is_off_by_default(self):
-        rule = next(r for r in cc.load_rules() if r.id == "windows.recyclebin")
-        self.assertFalse(rule.default)
-        self.assertTrue(rule.warning)
+    def test_recycle_bin_is_never_a_cleanup_rule(self):
+        # Emptying the Recycle Bin is its own operation with its own confirmation (NS-04), so no
+        # selector (Recommended, All, a group) can include it.
+        rules = cc.load_rules()
+        self.assertFalse([r.id for r in rules if any(a.startswith("EmptyRecycleBin") for a in r.actions)])
+        self.assertNotIn("EmptyRecycleBin", cc.ACTIONS)
 
     def test_temp_rules_skip_recent_files(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -63,9 +65,10 @@ class CleanupDefaultsTest(unittest.TestCase):
 
 class DriverClassTest(unittest.TestCase):
     def test_boot_input_and_network_classes_are_never_offered(self):
-        for c in ("System", "HDC", "SCSIAdapter", "Net", "USB", "Keyboard", "Mouse", "Firmware"):
-            self.assertFalse(du.offerable(c), c)
-        for c in ("Display", "MEDIA", "Bluetooth", "Printer"):
+        for c in ("System", "HDC", "SCSIAdapter", "Net", "USB", "Keyboard", "Mouse", "Firmware", "Bluetooth",
+                  "HIDClass", "", "OTHER", "SomethingNew"):
+            self.assertFalse(du.offerable(c), c)            # allowlist: unknown classes are refused too
+        for c in ("Display", "MEDIA", "Printer", "Image", "Camera", "Monitor"):
             self.assertTrue(du.offerable(c), c)
 
 

@@ -1,8 +1,14 @@
 """Uninstaller: list installed software, run its own uninstaller, then offer to sweep leftovers.
 
-Flow: launch the vendor uninstaller -> wait for it -> check the program is really gone ->
-look for leftover tasks, services, registry keys, shortcuts and folders -> the user confirms
-each item -> registry keys are exported first, then everything confirmed is removed.
+Flow: launch the vendor uninstaller -> wait for it -> check it reported success and the program
+is really gone -> look for leftover tasks, services, registry keys, shortcuts and folders -> the
+user confirms each item -> everything is re-checked, registry keys, services and tasks are
+exported first, and folders and shortcuts are moved to quarantine (quarantine.py), so a mistake
+can be put back.
+
+Only a program's own registered install folder is pre-ticked; anything found by name is listed
+unticked. Per-user programs and Store apps are never uninstalled while Nestsweep runs as
+administrator: their uninstaller would run with admin rights, possibly in another account.
 
 Leftover detection is conservative (see safety.py): install folders that are too broad,
 shared with another program, or inside Windows are ignored; Microsoft services/tasks and
@@ -17,7 +23,11 @@ import time
 import winreg
 from dataclasses import dataclass, asdict, field
 
-from . import common, safety
+from . import common, quarantine, safety
+
+# Exit codes that mean the uninstaller finished: success, and MSI's "restart needed/started".
+OK_CODES = {0}
+RESTART_CODES = {3010, 1641}
 
 UNINSTALL = r"Software\Microsoft\Windows\CurrentVersion\Uninstall"
 SOURCES = [
@@ -110,14 +120,23 @@ def _store_apps() -> list[Software]:
 
 # ---------------------------------------------------------------- remove
 
-def run_uninstaller(sw: Software, quiet: bool = False, progress=None) -> int:
-    """Run the vendor uninstaller and wait for it (and children it spawns) to exit."""
+def is_per_user(sw: Software) -> bool:
+    return sw.is_store_app or sw.reg_path.upper().startswith("HKCU")
+
+
+def run_uninstaller(sw: Software, quiet: bool = False, progress=None) -> dict:
+    """Run the vendor uninstaller and wait for it (and helpers it spawns) to exit.
+    Returns {"code": exit code, "helpers_running": True if a helper outlived the wait}."""
+    if common.is_admin() and is_per_user(sw):
+        raise PermissionError(f"{sw.name} was installed just for your account. Nestsweep is running as "
+                              "administrator, so it won't run that uninstaller: open Nestsweep normally "
+                              "(not as administrator) to remove it.")
     _remember_location(sw)
     if progress:
         progress("launching_installer")
     if sw.is_store_app:
         common.powershell("Remove-AppxPackage -Package $env:NS_PKG", args={"pkg": sw.id[5:]}, strict=True)
-        return 0
+        return {"code": 0, "helpers_running": False}
     cmd = sw.quiet_uninstall_string if quiet and sw.quiet_uninstall_string else sw.uninstall_string
     # MsiExec /I{GUID} opens a modify dialog; /X{GUID} removes.
     cmd = re.sub(r"(?i)(msiexec(?:\.exe)?\s+)/I\s*(\{)", r"\1/X\2", cmd)
@@ -132,7 +151,24 @@ def run_uninstaller(sw: Software, quiet: bool = False, progress=None) -> int:
     deadline = time.time() + 600
     while time.time() < deadline and (_helpers() - before):
         time.sleep(1)
-    return proc.returncode
+    return {"code": proc.returncode, "helpers_running": bool(_helpers() - before)}
+
+
+def outcome(sw: Software, result: dict) -> str | None:
+    """Why leftovers must NOT be offered yet, or None when the program is verifiably gone."""
+    if result.get("helpers_running"):
+        return f"{sw.name}'s uninstaller is still running, so leftovers weren't checked. Scan again when it's done."
+    code = result.get("code")
+    if code in RESTART_CODES:
+        return f"{sw.name} needs a restart to finish uninstalling. Restart, then check for leftovers."
+    if code not in OK_CODES:
+        return f"{sw.name}'s uninstaller reported an error (code {code}), so nothing else was removed."
+    state = registration_state(sw)
+    if state == "present":
+        return f"{sw.name} is still installed (the uninstaller was cancelled or didn't finish)"
+    if state == "unknown":
+        return f"Nestsweep couldn't confirm {sw.name} was removed, so its leftovers weren't touched."
+    return None
 
 
 def _helpers() -> set[tuple[str, str]]:
@@ -151,16 +187,23 @@ def _remember_location(sw: Software) -> None:
     common.journal_add("uninstaller", sw.id, "remove", asdict(sw))
 
 
-def still_installed(sw: Software) -> bool:
-    """After the vendor uninstaller exits: is the program still registered? (cancelled or failed)"""
+def registration_state(sw: Software) -> str:
+    """After the vendor uninstaller exits: "present", "absent" or "unknown" (couldn't read)."""
     if sw.is_store_app:
         try:
-            return bool(common.powershell_json("Get-AppxPackage | Where-Object { $_.PackageFullName -eq $env:NS_PKG }",
-                                               args={"pkg": sw.id[5:]}))
+            return "present" if common.powershell_json(
+                "Get-AppxPackage | Where-Object { $_.PackageFullName -eq $env:NS_PKG }", args={"pkg": sw.id[5:]}) \
+                else "absent"
         except Exception:
-            return True
+            return "unknown"
     hive_name, _, sub = sw.reg_path.partition("\\")
-    return bool(sub) and common.reg_key_exists(common.HIVES[hive_name], sub, sw.reg_view)
+    if not sub or hive_name not in common.HIVES:
+        return "unknown"
+    return common.reg_key_state(common.HIVES[hive_name], sub, sw.reg_view)
+
+
+def still_installed(sw: Software) -> bool:
+    return registration_state(sw) != "absent"
 
 
 def find_leftovers(sw: Software, others: list[Software] = ()) -> list[Leftover]:
@@ -206,7 +249,7 @@ def find_leftovers(sw: Software, others: list[Software] = ()) -> list[Leftover]:
                 for prod in common.reg_subkeys(hive, f"Software\\{vendor}"):
                     if _matches(prod, tokens["name"]) and not _matches(prod, other_names):
                         out.append(Leftover("registry", f"{common.HIVE_NAMES[hive]}\\Software\\{vendor}\\{prod}",
-                                            {"view": 0, "suggested": True}))
+                                            {"view": 0, "suggested": False}))     # found by name: opt-in
     # 2. folders: the install folder + AppData/ProgramData/Program Files folders named after the product
     cands: dict[str, bool] = {}
     if loc:
@@ -246,7 +289,12 @@ def find_leftovers(sw: Software, others: list[Software] = ()) -> list[Leftover]:
         seen.add(key)
         if (os.path.isdir(c) and not safety.is_reparse(c) and not safety.is_protected_dir(c)
                 and not safety.is_inside_windows(c) and not owned_by_other(c, own_folder=(key == loc))):
-            out.append(Leftover("folder", c, {"size": _dir_size(c), "suggested": suggested}))
+            try:
+                ident = list(safety.file_identity(c, is_dir=True)[:2])
+            except OSError:
+                continue                       # can't identify it, so it can't be re-checked later
+            out.append(Leftover("folder", c, {"size": _dir_size(c), "suggested": suggested, "ident": ident,
+                                              "program": sw.name}))
     # 3. services and scheduled tasks whose program lives in the (verified) install folder
     if loc:
         base = r"SYSTEM\CurrentControlSet\Services"
@@ -254,14 +302,15 @@ def find_leftovers(sw: Software, others: list[Software] = ()) -> list[Leftover]:
             v = {k: val for k, (val, _) in common.reg_values(winreg.HKEY_LOCAL_MACHINE, f"{base}\\{svc}").items()}
             img = str(v.get("ImagePath") or "")
             if img and safety.is_under(common.exe_from_command(img), loc) and not safety.is_critical_service(svc, v):
-                out.append(Leftover("service", svc, {"suggested": False}))
+                out.append(Leftover("service", svc, {"suggested": False, "loc": loc, "image": img}))
         try:
             for t in common.powershell_json(
                     "Get-ScheduledTask | ForEach-Object { $e=($_.Actions|Select-Object -First 1).Execute;"
                     " [pscustomobject]@{Path=$_.TaskPath;Name=$_.TaskName;Exec=[string]$e} }"):
                 if (t["Exec"] and not safety.is_system_task(t["Path"])
                         and safety.is_under(os.path.expandvars(t["Exec"].strip('"')), loc)):
-                    out.append(Leftover("task", t["Path"] + t["Name"], {"path": t["Path"], "name": t["Name"], "suggested": False}))
+                    out.append(Leftover("task", t["Path"] + t["Name"], {"path": t["Path"], "name": t["Name"],
+                                                                        "exec": t["Exec"], "loc": loc, "suggested": False}))
         except Exception:
             pass
     # 4. Start Menu shortcuts named after the product
@@ -272,7 +321,7 @@ def find_leftovers(sw: Software, others: list[Software] = ()) -> list[Leftover]:
         for root, _, files in safety.walk(menu):
             for f in files:
                 if f.lower().endswith(".lnk") and _matches(f[:-4], tokens["name"]) and not _matches(f[:-4], other_names):
-                    out.append(Leftover("shortcut", os.path.join(root, f), {"suggested": True}))
+                    out.append(Leftover("shortcut", os.path.join(root, f), {"suggested": False, "program": sw.name}))
     return out
 
 
@@ -335,19 +384,26 @@ def remove_leftovers(leftovers: list[Leftover], progress=None) -> dict:
                     raise PermissionError("Windows tasks are never removed")
                 # Export the task's XML first (re-import with schtasks /create /xml); no backup, no delete.
                 dest = _backup_file("leftover_task_" + lo.detail["name"], ".xml")
+                # Still the task that was reviewed: same first program as when it was found.
                 common.powershell("$t = @(Get-ScheduledTask | Where-Object { $_.TaskPath -eq $env:NS_PATH -and"
                                   " $_.TaskName -eq $env:NS_NAME }); if ($t.Count -ne 1) { throw 'task not found' };"
+                                  " $e = [string]($t[0].Actions | Select-Object -First 1).Execute;"
+                                  " if ($e -ne $env:NS_EXEC) { throw 'the task changed since it was reviewed' };"
                                   " $x = Export-ScheduledTask -InputObject $t[0];"
                                   " if (-not $x) { throw 'could not export the task' };"
                                   " [IO.File]::WriteAllText($env:NS_DEST, $x, [Text.Encoding]::Unicode);"
                                   " $t[0] | Unregister-ScheduledTask -Confirm:$false",
-                                  args={"path": lo.detail["path"], "name": lo.detail["name"], "dest": str(dest)},
-                                  strict=True)
+                                  args={"path": lo.detail["path"], "name": lo.detail["name"], "dest": str(dest),
+                                        "exec": lo.detail.get("exec", "")}, strict=True)
             elif lo.kind == "service":
                 v = {k: val for k, (val, _) in common.reg_values(
                     winreg.HKEY_LOCAL_MACHINE, f"SYSTEM\\CurrentControlSet\\Services\\{lo.target}").items()}
                 if safety.is_critical_service(lo.target, v):
                     raise PermissionError("protected service")
+                img = str(v.get("ImagePath") or "")
+                if not lo.detail.get("loc") or img != lo.detail.get("image") or \
+                        not safety.is_under(common.exe_from_command(img), lo.detail["loc"]):
+                    raise PermissionError("the service changed since it was reviewed, so it was left alone")
                 if not common.reg_export(f"HKLM\\SYSTEM\\CurrentControlSet\\Services\\{lo.target}",
                                          "leftover_service_" + lo.target):
                     raise OSError("couldn't back up the service's settings, so it was left alone")
@@ -362,12 +418,21 @@ def remove_leftovers(leftovers: list[Leftover], progress=None) -> dict:
                 root, sub = common.split_key(lo.target)
                 common.reg_delete_tree(root, sub, view)
             elif lo.kind == "shortcut":
-                safety.recycle(lo.target)
+                if safety.is_reparse(lo.target) or not lo.target.lower().endswith(".lnk"):
+                    raise PermissionError("not a plain shortcut")
+                quarantine.move_in(lo.target, lo.detail.get("program", ""), "shortcut")
             elif lo.kind == "folder":
                 if (safety.is_reparse(lo.target) or safety.is_protected_dir(lo.target)
                         or safety.is_inside_windows(lo.target)):
                     raise PermissionError("protected folder")
-                safety.recycle(lo.target)        # Recycle Bin, so it can be restored from the desktop
+                try:
+                    now = list(safety.file_identity(lo.target, is_dir=True)[:2])
+                except OSError:
+                    now = None
+                if not lo.detail.get("ident") or now != list(lo.detail["ident"]):
+                    raise PermissionError("the folder was replaced since it was reviewed, so it was left alone")
+                # Moved, not deleted: it can be put back from the Uninstaller page.
+                quarantine.move_in(lo.target, lo.detail.get("program", ""), "folder", lo.detail.get("size", 0))
             stats["removed"] += 1
         except Exception as e:
             stats["errors"].append(f"{lo.kind} {lo.target}: {e}")

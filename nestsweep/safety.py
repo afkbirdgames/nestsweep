@@ -42,7 +42,7 @@ def norm(path: str) -> str:
 def is_under(path: str, folder: str) -> bool:
     """True if `path` is strictly inside `folder`, after resolving junctions and short names."""
     p, f = norm(path), norm(folder)
-    return bool(p and f) and p.startswith(f.rstrip("\\") + "\\")
+    return bool(p and f) and p.startswith(f.rstrip("\\/") + os.sep)
 
 
 def is_reparse(path_or_entry) -> bool:
@@ -110,6 +110,9 @@ class _Win32:
         self._close = k.CloseHandle
         self._close.argtypes = [w.HANDLE]
         self._close.restype = w.BOOL
+        self._info = k.GetFileInformationByHandle
+        self._info.argtypes = [w.HANDLE, ctypes.c_void_p]
+        self._info.restype = w.BOOL
 
     @staticmethod
     def _fail(code=None):
@@ -126,6 +129,25 @@ class _Win32:
         flags = self.OPEN_REPARSE_POINT | (self.BACKUP_SEMANTICS if is_dir else 0)
         return self._open(path, self.DELETE | self.FILE_READ_ATTRIBUTES,
                           self.SHARE_READ | self.SHARE_WRITE | self.SHARE_DELETE, flags)
+
+    def open_meta(self, path: str, is_dir: bool):
+        """Read-only handle for recording what a scanned item is (no delete access asked for)."""
+        flags = self.OPEN_REPARSE_POINT | (self.BACKUP_SEMANTICS if is_dir else 0)
+        return self._open(path, self.FILE_READ_ATTRIBUTES, self.SHARE_READ | self.SHARE_WRITE | self.SHARE_DELETE, flags)
+
+    def identity(self, h) -> tuple[int, int, int, int]:
+        """(volume serial, file index, size, last-write FILETIME) of the opened object."""
+        from ctypes import wintypes as w
+
+        class BY_HANDLE_FILE_INFORMATION(ctypes.Structure):
+            _fields_ = [("attrs", w.DWORD), ("c", w.FILETIME), ("a", w.FILETIME), ("m", w.FILETIME),
+                        ("vol", w.DWORD), ("size_hi", w.DWORD), ("size_lo", w.DWORD), ("links", w.DWORD),
+                        ("idx_hi", w.DWORD), ("idx_lo", w.DWORD)]
+        info = BY_HANDLE_FILE_INFORMATION()
+        if not self._info(h, ctypes.byref(info)):
+            self._fail()
+        mtime = (info.m.dwHighDateTime << 32) | info.m.dwLowDateTime
+        return (info.vol, (info.idx_hi << 32) | info.idx_lo, (info.size_hi << 32) | info.size_lo, mtime)
 
     def open_folder(self, path: str):
         """A rule folder, held open without delete sharing: while the handle is open nobody can
@@ -240,7 +262,33 @@ class PinnedFolder:
         self.close()
 
 
-def delete_inside(path: str, base_id: str, is_dir: bool = False, may_be_base: bool = False) -> None:
+class ChangedSinceScan(OSError):
+    """The item at this path isn't the one that was scanned and approved (replaced or modified)."""
+
+
+def file_identity(path: str, is_dir: bool = False) -> tuple[int, int, int, int]:
+    """What a scanned item *is*: (volume serial, file index, size, last-write time), read from a
+    handle to the item itself (never through a junction at the end of the path). Cleanup records
+    this in its plan and delete_inside checks it again, so only the approved objects are deleted."""
+    w = _win32()
+    h = w.open_meta(_win_path(path), is_dir)
+    try:
+        return tuple(w.identity(h))
+    finally:
+        w.close(h)
+
+
+def same_identity(expected, got, is_dir: bool) -> bool:
+    """Files must be byte-for-byte the scanned version (same object, size and last-write time).
+    For folders only the object counts: deleting their contents changes their last-write time."""
+    if expected is None or got is None:
+        return False
+    expected, got = tuple(expected), tuple(got)
+    return expected[:2] == got[:2] if is_dir else expected == got
+
+
+def delete_inside(path: str, base_id: str, is_dir: bool = False, may_be_base: bool = False,
+                  expect=None) -> None:
     """Delete one plain file, or one empty folder, only if the object actually opened is inside
     the rule folder `base_id` (from folder_id) at the moment it is deleted.
 
@@ -252,7 +300,8 @@ def delete_inside(path: str, base_id: str, is_dir: bool = False, may_be_base: bo
     handle. Whatever the path turns into afterwards, only the opened object can be deleted.
     Keep the rule folder pinned (PinnedFolder) meanwhile so it can't be swapped either.
     Any failure raises and nothing is deleted. A folder is only deleted when it is empty
-    (Windows refuses otherwise); with may_be_base it may be the rule folder itself."""
+    (Windows refuses otherwise); with may_be_base it may be the rule folder itself. With `expect`
+    (from file_identity) the opened object must also be exactly the one that was scanned."""
     if not base_id or not path:
         raise OSError(f"no rule folder to check {path} against")
     w = _win32()
@@ -267,6 +316,8 @@ def delete_inside(path: str, base_id: str, is_dir: bool = False, may_be_base: bo
         inside = real.startswith(base_id + os.sep) or (is_dir and may_be_base and real == base_id)
         if not inside:
             raise OSError(f"{path} now leads outside its folder, so it was left alone")
+        if expect is not None and not same_identity(expect, w.identity(h), is_dir):
+            raise ChangedSinceScan(f"{path} changed after you approved the cleanup, so it was left alone")
         w.mark_delete(h)
     finally:
         w.close(h)
@@ -469,6 +520,10 @@ def cleanup_base_ok(base: str) -> bool:
     p = norm(base)
     if not p or is_drive_root(p) or p.count("\\") < 2:
         return False
+    # Never inside anyone's Documents, Desktop, Downloads, OneDrive... even if it's called Temp:
+    # a %TEMP% redirected into Documents\Project\Temp may hold the user's own work.
+    if in_personal_folder(p):
+        return False
     # Never anyone's profile root, even one called TEMP: Windows signs people in to
     # C:\Users\TEMP when their own profile fails to load.
     if _is_profile_root(p):
@@ -486,7 +541,9 @@ def cleanup_base_ok(base: str) -> bool:
 
 _SENSITIVE_WORDS = ("antivirus", "anti-virus", "security", "defender", "firewall", "malware", "endpoint",
                     "vpn", "audio", "sound", "maxxaudio", "waves", "nahimic", "backup", "bitlocker",
-                    "encrypt", "password", "smartcard", "biometric", "fingerprint", "touchpad", "synaptics")
+                    "encrypt", "password", "smartcard", "biometric", "fingerprint", "touchpad", "synaptics",
+                    "accessibility", "narrator", "magnifier", "screen reader", "nvda", "jaws", "zoomtext",
+                    "dragon", "braille", "eye control", "tobii", "on-screen keyboard")
 
 
 @lru_cache(maxsize=1)
@@ -527,3 +584,77 @@ def is_sensitive_service(name: str, values: dict) -> bool:
     deps = values.get("DependOnService") or []
     deps = [deps] if isinstance(deps, str) else list(deps)
     return any(str(d).lower() in ("audiosrv", "audioendpointbuilder", "ndisuio", "rasman", "bfe", "mpssvc") for d in deps)
+
+
+# ---------------------------------------------------------------- the admin-only ProgramData folder
+
+ADMIN_SIDS = ("S-1-5-32-544", "S-1-5-18")     # Administrators, SYSTEM
+_WRITE_RIGHTS = 0x500D0156   # write/append data, write EA/attributes, delete child, DELETE, WRITE_DAC,
+#                              WRITE_OWNER, GENERIC_ALL, GENERIC_WRITE
+
+
+def machine_root():
+    from pathlib import Path
+    from . import common
+    return Path(os.environ.get("ProgramData") or r"C:\ProgramData") / common.APP_NAME
+
+
+def _acl_facts(path: str) -> dict:
+    """Owner SID and the SIDs (other than administrators, SYSTEM, CREATOR OWNER and Windows'
+    service accounts) that an Allow rule lets write, delete or change permissions."""
+    from . import common
+    out = common.powershell(
+        "$a = Get-Acl -LiteralPath $env:NS_P;"
+        " $bad = @($a.Access | Where-Object { $_.AccessControlType -eq 'Allow' -and"
+        f" ([long]$_.FileSystemRights -band {_WRITE_RIGHTS}) -ne 0 }} | ForEach-Object {{"
+        " try { $_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value }"
+        " catch { [string]$_.IdentityReference } } |"
+        " Where-Object { $_ -notin @('S-1-5-32-544','S-1-5-18','S-1-3-0') -and $_ -notlike 'S-1-5-80-*' });"
+        " [pscustomobject]@{ Owner = $a.GetOwner([Security.Principal.SecurityIdentifier]).Value; Bad = $bad }"
+        " | ConvertTo-Json -Compress", args={"p": path}, strict=True, timeout=60)
+    import json
+    d = json.loads(out.strip() or "{}")
+    bad = d.get("Bad") or []
+    return {"owner": d.get("Owner", ""), "writers": [bad] if isinstance(bad, str) else list(bad)}
+
+
+def machine_root_trusted() -> bool:
+    """%ProgramData%\\Nestsweep is trusted only if it is a plain folder, owned by administrators
+    or SYSTEM, writable by nobody else (checked from its actual permissions, not assumed), and has
+    no junctions or links anywhere inside. Elevated restores and quarantine use it."""
+    root = machine_root()
+    if not root.is_dir() or is_reparse(str(root)):
+        return False
+    try:
+        facts = _acl_facts(str(root))
+    except Exception:
+        return False
+    if facts["owner"] not in ADMIN_SIDS or facts["writers"]:
+        return False
+    for r, ds, fs in os.walk(root):
+        if any(is_reparse(os.path.join(r, n)) for n in ds + fs):
+            return False
+    return True
+
+
+def secure_machine_root():
+    """Create or verify the admin-only folder. Any user can pre-create folders under ProgramData,
+    so an existing one that isn't trusted is moved aside (never used, never deleted) and a fresh
+    one is made with only Administrators and SYSTEM allowed."""
+    import time
+    from . import common
+    if not common.is_admin():
+        raise PermissionError("This needs administrator rights.")
+    root = machine_root()
+    if root.exists() and not machine_root_trusted():
+        root.rename(root.with_name(f"{root.name}.untrusted-{time.strftime('%Y%m%d-%H%M%S')}"))
+    if not root.exists():
+        root.mkdir(parents=True)
+        common.run(["icacls", str(root), "/setowner", "*S-1-5-32-544", "/Q"])
+        cp = common.run(["icacls", str(root), "/inheritance:r", "/grant:r", "*S-1-5-32-544:(OI)(CI)F",
+                         "*S-1-5-18:(OI)(CI)F", "/Q"])
+        if cp.returncode != 0:
+            raise OSError("couldn't lock down Nestsweep's ProgramData folder: " + (cp.stdout or cp.stderr).strip())
+        if not machine_root_trusted():
+            raise OSError("Nestsweep's ProgramData folder couldn't be locked down to administrators")
+    return root

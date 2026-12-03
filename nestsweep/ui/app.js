@@ -65,6 +65,7 @@
       return await fn();
     } catch (e) {
       if (quiet === true || quiet.includes(e.kind)) throw e;
+      if (e.kind === "UpdateRequired") { showUpdate(true); throw e; }
       const admin = e.kind === "PermissionError" && !S.info.admin;
       toast("err", admin ? "Administrator rights needed" : "That didn't work", e.message, admin ? { label: "Restart as administrator", run: elevate } : null);
       throw e;
@@ -108,22 +109,40 @@
     setTimeout(() => el.remove(), action ? 9000 : 5200);
   }
 
-  function modal({ title, body, confirm = "Continue", cancel = "Cancel", danger = false, wide = false, left = "", focusCancel = false }) {
+  // Every dialog opens with the focus on Cancel (or the only button), so pressing Enter twice, or
+  // Enter by habit, never confirms a change. Tab stays inside the dialog, and the focus goes back
+  // where it was when the dialog closes.
+  let modalSeq = 0;
+  function modal({ title, body, confirm = "Continue", cancel = "Cancel", danger = false, wide = false, left = "" }) {
     return new Promise((resolve) => {
+      const before = document.activeElement;
+      const hid = `modalTitle${++modalSeq}`;
       const scrim = document.createElement("div");
       scrim.className = "scrim";
-      scrim.innerHTML = `<div class="modal ${wide ? "wide" : ""}" role="dialog" aria-modal="true">
-        <div class="modal-head"><h2>${esc(title)}</h2></div>
+      scrim.innerHTML = `<div class="modal ${wide ? "wide" : ""}" role="dialog" aria-modal="true" aria-labelledby="${hid}">
+        <div class="modal-head"><h2 id="${hid}">${esc(title)}</h2></div>
         <div class="modal-body">${body}</div>
         <div class="modal-foot">${left ? `<div class="left">${left}</div>` : ""}
           ${cancel ? `<button class="btn ghost" data-r="0">${esc(cancel)}</button>` : ""}
           <button class="btn ${danger ? "danger" : "primary"}" data-r="1">${esc(confirm)}</button></div></div>`;
-      const close = (v) => { scrim.remove(); document.removeEventListener("keydown", key); resolve(v ? scrim : null); };
-      const key = (e) => { if (e.key === "Escape") close(false); };
+      const close = (v) => {
+        scrim.remove(); document.removeEventListener("keydown", key, true); resolve(v ? scrim : null);
+        if (before && before.focus && document.contains(before)) before.focus({ preventScroll: true });
+      };
+      const key = (e) => {
+        if (e.key === "Escape") { e.preventDefault(); close(false); return; }
+        if (e.key === "Tab") {
+          const f = $$('button, input, select, textarea, a[href], [tabindex]:not([tabindex="-1"])', scrim).filter((x) => !x.disabled);
+          if (!f.length) return;
+          const i = f.indexOf(document.activeElement);
+          if (e.shiftKey && (i <= 0)) { e.preventDefault(); f[f.length - 1].focus(); }
+          else if (!e.shiftKey && (i === -1 || i === f.length - 1)) { e.preventDefault(); f[0].focus(); }
+        }
+      };
       scrim.addEventListener("click", (e) => { if (e.target === scrim) close(false); const b = e.target.closest("[data-r]"); if (b) close(b.dataset.r === "1"); });
-      document.addEventListener("keydown", key);
+      document.addEventListener("keydown", key, true);
       document.body.appendChild(scrim);
-      $(focusCancel && cancel ? '[data-r="0"]' : '[data-r="1"]', scrim).focus();
+      $(cancel ? '[data-r="0"]' : '[data-r="1"]', scrim).focus();
     });
   }
   const listHtml = (items) => `<ul>${items.slice(0, 12).map((x) => `<li>${esc(x)}</li>`).join("")}${items.length > 12 ? `<li>and ${items.length - 12} more</li>` : ""}</ul>`;
@@ -410,7 +429,12 @@
             </div>
             ${blockers.length ? `<div class="note">${I.alert}<div>Close these apps first or their categories will be skipped: <b>${esc([...new Set(blockers.flatMap(([, p]) => p))].join(", "))}</b>
               <div style="margin-top:4px;color:var(--muted)">${blockers.map(([id]) => esc(ruleName[id] || id)).join(", ")}</div></div></div>` : ""}
-            <div class="note plain">${I.info}<div>Nestsweep measures again right before it cleans, and skips files that are in use. Registry entries are backed up first.</div></div>
+            <div class="panel mini">
+              <h3>Recycle Bin</h3>
+              <p class="dim" style="margin:4px 0 10px;font-size:12.5px">Never part of a cleanup. Emptying it is permanent, so it has its own button.</p>
+              <div class="btns"><button class="btn sm" data-act="rb-empty">${I.trash}Empty Recycle Bin…</button></div>
+            </div>
+            <div class="note plain">${I.info}<div>Clean removes only the files your last analysis measured, each checked again right before it's removed. Files that changed or appeared since, or that are in use, are left alone. Registry entries are backed up first.</div></div>
           </div>
         </div>
       </div>`;
@@ -423,24 +447,54 @@
     refreshOverview();
   }
 
+  const sameSet = (a, b) => a.length === b.length && a.every((x) => b.includes(x));
   async function ccClean() {
     let ids = [...S.cc.picked];
-    if (!S.cc.result) await ccAnalyse();
+    if (!ids.length) return;
+    // The confirmation must describe exactly what will be deleted: analyze again if the
+    // selection changed since the last analysis.
+    if (!S.cc.result || !sameSet(ids, S.cc.result.ids || [])) await ccAnalyse();
+    const plan = S.cc.result.plan;
     const blockers = await call("cc_blockers", ids);
     const names = Object.fromEntries(S.cc.rules.map((r) => [r.id, r.name]));
     const blocked = Object.keys(blockers);
     const bytes = ids.reduce((a, id) => a + (blocked.includes(id) ? 0 : ((S.cc.result.rules[id] || {}).bytes || 0)), 0);
+    const roots = [...new Set(ids.filter((i) => !blocked.includes(i)).flatMap((i) => (S.cc.result.rules[i] || {}).roots || []))];
     const body = `<p>About <b style="color:var(--text)">${size(bytes)}</b> will be permanently deleted from:</p>
       ${listHtml(ids.filter((i) => !blocked.includes(i)).map((i) => names[i]))}
+      ${roots.length ? `<p style="font-size:12.5px">Folders: ${roots.slice(0, 6).map((r) => `<code style="display:block;color:var(--text);word-break:break-all">${esc(r)}</code>`).join("")}${roots.length > 6 ? `and ${roots.length - 6} more` : ""}</p>` : ""}
       ${blocked.length ? `<div class="note">${I.alert}<div>Skipping ${esc(blocked.map((i) => names[i]).join(", "))} because ${esc([...new Set(Object.values(blockers).flat())].join(", "))} is running.</div></div>` : ""}`;
-    if (!(await modal({ title: "Clean now?", body, confirm: "Clean", danger: false }))) return;
+    if (!(await modal({ title: "Clean now?", body, confirm: "Clean", danger: true }))) return;
     ids = ids.filter((i) => !blocked.includes(i));
     if (!ids.length) return;
-    const st = await work("cleanup", "Cleaning", () => call("cc_clean", ids));
+    let st;
+    try {
+      st = await work("cleanup", "Cleaning", () => call("cc_clean", plan, ids), ["ChangedError"]);
+    } catch (e) {
+      S.cc.result = null;
+      if (e.kind === "ChangedError") { toast("err", "Nothing was cleaned", e.message); rerender(); }
+      return;
+    }
     S.cc.result = null;
-    toast("ok", `Cleared ${size(st.bytes)}`, `${plural(st.files, "file")} removed${st.skipped_in_use ? `, ${st.skipped_in_use} in use and skipped` : ""}${st.errors ? `, ${plural(st.errors, "error")}` : ""}.`);
+    const extra = [st.skipped_in_use ? `${st.skipped_in_use} in use and skipped` : "", st.changed ? `${st.changed} changed since the analysis and left alone` : "",
+      st.errors ? plural(st.errors, "error") : ""].filter(Boolean).join(", ");
+    toast(st.errors ? "err" : "ok", `Cleared ${size(st.bytes)}`, `${plural(st.files, "file")} removed${extra ? ", " + extra : ""}.`);
     setStatus(`Cleaned ${size(st.bytes)}.`);
     await refreshOverview();
+  }
+
+  async function rbEmpty() {
+    const rb = await work("cleanup", "Checking the Recycle Bin", () => call("rb_info"));
+    if (!rb.items) { toast("ok", "The Recycle Bin is already empty", ""); return; }
+    const ok = await modal({
+      title: "Permanently empty the Recycle Bin?", danger: true, confirm: "Empty it permanently", cancel: "Keep everything",
+      body: `<p><b style="color:var(--text)">${plural(rb.items, "item")}</b> (${size(rb.bytes)}) will be deleted for good. Nothing in the Recycle Bin can be restored after this.</p>
+        <p>Open the Recycle Bin on your desktop first if there's anything you might still want.</p>`,
+    });
+    if (!ok) return;
+    const r = await work("cleanup", "Emptying the Recycle Bin", () => call("rb_empty", rb.items, rb.bytes));
+    toast("ok", "Recycle Bin emptied", `${plural(r.items, "item")}, ${size(r.bytes)}.`);
+    refreshOverview();
   }
 
   // ---------------------------------------------------------------- uninstaller
@@ -467,21 +521,47 @@
           </tbody></table>
         ${rows.length ? "" : `<div class="empty" style="padding:40px"><p>No programs match “${esc(un.q)}”.</p></div>`}
       </div>
+      ${(un.quarantine || []).length ? `<div class="panel" style="margin-top:14px">
+        <div class="panel-head"><h2>Removed leftovers</h2><span class="sub">Kept so you can put them back. ${size(un.quarantine.reduce((a, q) => a + (q.size || 0), 0))}</span></div>
+        <div class="list">${un.quarantine.map((q) => `<div class="row">
+          <span class="chip">${esc(q.kind)}</span><span class="cell"><span class="name">${esc(q.original)}</span><span class="meta">${esc(q.program)} · removed ${esc(q.time)}</span></span>
+          <button class="btn sm" data-qrestore="${esc(q.id)}">${I.restore}Put back</button>
+          <button class="btn sm ghost" data-qpurge="${esc(q.id)}">${I.trash}Delete for good</button></div>`).join("")}</div></div>` : ""}
       ${selbar(un.picked.size, "program", `<button class="btn danger" data-act="un-remove" ${S.busy.uninstaller ? "disabled" : ""}>${I.trash}Uninstall</button>`)}`;
   }
 
   async function unScan() {
     S.un.items = await work("uninstaller", "Listing installed programs", () => call("un_scan"));
+    try { S.un.quarantine = await call("qu_list"); } catch (e) { S.un.quarantine = []; }
     S.un.picked.clear();
     setStatus(`${plural(S.un.items.length, "program")} installed.`);
   }
 
+  async function quRestore(id) {
+    const q = (S.un.quarantine || []).find((x) => x.id === id);
+    if (!q || !(await modal({ title: "Put this back?", body: `<p>${esc(q.original)} will be moved back where it was.</p>`, confirm: "Put back" }))) return;
+    await work("uninstaller", "Putting it back", () => call("qu_restore", id));
+    toast("ok", "Put back", q.original);
+    unScan();
+  }
+  async function quPurge(id) {
+    const q = (S.un.quarantine || []).find((x) => x.id === id);
+    if (!q || !(await modal({ title: "Delete this for good?", danger: true, confirm: "Delete permanently", cancel: "Keep it",
+      body: `<p>${esc(q.original)} (${size(q.size || 0)}) will be deleted permanently and can't be put back.</p>` }))) return;
+    await work("uninstaller", "Deleting", () => call("qu_purge", id));
+    unScan();
+  }
+
   async function unRemove() {
     const picks = S.un.items.filter((s) => S.un.picked.has(s.id));
+    const mine = picks.filter((p) => p.per_user || p.store);
+    if (S.info.admin && mine.length) {
+      toast("err", "Open Nestsweep normally for these", `${mine.map((p) => p.name).join(", ")} ${mine.length === 1 ? "was" : "were"} installed just for your account. Nestsweep won't run ${mine.length === 1 ? "its uninstaller" : "their uninstallers"} with administrator rights: close Nestsweep and open it again without "Run as administrator".`);
+      return;
+    }
     const ok = await modal({
       title: picks.length === 1 ? `Uninstall ${picks[0].name}?` : `Uninstall ${picks.length} programs?`,
       body: `${listHtml(picks.map((p) => p.name))}<p>Each program's own uninstaller will open. Finish it, then Nestsweep looks for anything left behind and asks before removing it.</p>
-        ${S.info.admin && picks.some((p) => p.per_user) ? `<div class="note">${I.alert}<div>${esc(picks.filter((p) => p.per_user).map((p) => p.name).join(", "))} was installed just for your account. Its uninstaller will run with administrator rights because Nestsweep is running as administrator.</div></div>` : ""}
         ${picks.filter((p) => p.command).length ? `<p style="font-size:12.5px">This runs: ${picks.filter((p) => p.command).map((p) => `<code style="display:block;color:var(--text);word-break:break-all;margin-top:4px">${esc(p.command)}</code>`).join("")}</p>` : ""}`,
       confirm: "Uninstall", danger: true,
     });
@@ -496,8 +576,9 @@
       return unScan();
     }
     const scrim = await modal({
-      title: "Clean up what was left behind?", wide: true, confirm: "Delete selected", danger: true, cancel: "Keep all",
-      body: `<p>The uninstaller left these on your PC. Ticked items clearly belonged to the program; check the others before ticking them. Registry keys are exported to your backups first.</p>
+      title: "Clean up what was left behind?", wide: true, confirm: "Remove selected", danger: true, cancel: "Keep all",
+      body: `<p>The uninstaller left these on your PC. Only the program's own install folder is ticked; the others were found by name, so tick them only if you're sure they belonged to it.</p>
+        <p style="font-size:12.5px">Folders and shortcuts are moved aside, not deleted: you can put them back from this page. Registry keys, services and tasks are exported to your backups first.</p>
         <div class="list-box">${leftovers.map((l) => `<label class="row click">
           <input type="checkbox" class="check" data-lo="${esc(l.id)}" ${l.suggested ? "checked" : ""}>
           <span class="chip">${esc(l.kind)}</span><span class="cell"><span class="meta" style="color:var(--text)">${esc(l.target)}</span></span>
@@ -506,7 +587,7 @@
     if (scrim) {
       const ids = $$("[data-lo]", scrim).filter((c) => c.checked).map((c) => c.dataset.lo);
       const st = await work("uninstaller", "Removing leftovers", () => call("un_remove_leftovers", ids));
-      toast(st.errors.length ? "err" : "ok", `Removed ${plural(st.removed, "leftover")}`, st.errors.slice(0, 3).join("\n"));
+      toast(st.errors.length ? "err" : "ok", `Removed ${plural(st.removed, "leftover")}`, st.errors.length ? st.errors.slice(0, 3).join("\n") : "You can put folders and shortcuts back from the Uninstaller page.");
     }
     unScan();
   }
@@ -616,8 +697,18 @@
   }
   async function smToggle(id, on) {
     const it = S.sm.items.find((i) => i.id === id);
+    let confirmed = false;
+    if (!on && (it.care || it.type === "windows_service" || it.type === "scheduled_task")) {
+      const ok = await modal({
+        title: `Turn off ${it.name}?`, danger: !!it.care, confirm: "Turn off", cancel: "Leave it on",
+        body: it.care ? `<p>This looks like a security, sound, input or accessibility helper. Turning it off can stop protection, sound, a touchpad or an assistive tool from working after the next restart.</p><p>You can turn it back on here.</p>`
+          : `<p>${it.type === "windows_service" ? "This service" : "This task"} will stop starting automatically. You can turn it back on here.</p>`,
+      });
+      if (!ok) { rerender(); return; }
+      confirmed = true;
+    }
     try {
-      await work("startup", on ? "Turning on" : "Turning off", () => call("sm_set_enabled", id, on));
+      await work("startup", on ? "Turning on" : "Turning off", () => call("sm_set_enabled", id, on, confirmed));
       it.enabled = on;
       setStatus(`${it.name} turned ${on ? "on" : "off"}.`);
     } catch (e) { /* toast already shown; rerender restores the switch */ }
@@ -705,7 +796,9 @@
         <button class="btn primary" data-act="du-update" ${S.busy.drivers || !picked.some((d) => d.update) ? "disabled" : ""}>${I.updates}Update</button>`)}`;
   }
   async function duScan() {
-    S.du.items = await work("drivers", "Scanning devices", () => call("du_scan"));
+    const r = await work("drivers", "Scanning devices", () => call("du_scan"));
+    S.du.items = r.devices;
+    if (r.notes && r.notes.length) toast("err", "Driver check incomplete", r.notes.join(" "));
     S.du.picked = new Set();      // nothing pre-selected: driver updates are always a deliberate choice
     refreshOverview();
   }
@@ -713,8 +806,8 @@
     const picks = S.du.items.filter((d) => S.du.picked.has(d.id) && d.update);
     const scrim = await modal({
       title: `Update ${plural(picks.length, "driver")}?`, confirm: "Update drivers",
-      body: `${listHtml(picks.map((d) => `${d.name} (${d.update.date})`))}
-        <p>First a System Restore point is created and checked. Then each third-party driver is backed up so you can restore it from here; a device whose backup fails is skipped. Built-in Windows drivers stay in Windows' driver store and can be rolled back from Device Manager.</p>`,
+      body: `${listHtml(picks.map((d) => `${d.name} (${d.update.date})${d.affected && d.affected.length > 1 ? `, also installs on: ${d.affected.filter((n) => n !== d.name).join(", ")}` : ""}`))}
+        <p>First a System Restore point is created and checked. Then every device each driver will install on is backed up so you can restore it from here; if any of them can't be backed up, that driver isn't installed. Built-in Windows drivers are only updated when the restore point was made.</p>`,
     });
     if (!scrim) return;
     const ids = picks.map((d) => d.id);
@@ -725,7 +818,6 @@
       if (e.kind !== "RestorePointError") return;
       const go = await modal({
         title: "No restore point was created", danger: true, confirm: "Update without a restore point", cancel: "Don't update",
-        focusCancel: true,
         body: `<p>${esc(e.message)}</p><p>Nothing has been changed. You can still update: drivers are backed up first either way, but without a restore point you can't roll the whole system back if Windows has trouble starting.</p>
           <label class="toggle-label" style="color:var(--text)"><input type="checkbox" class="check" id="noRpAck">I understand and want to update anyway</label>`,
       });
@@ -734,9 +826,11 @@
       res = await work("drivers", "Updating drivers", () => call("du_update", ids, false));
     }
     if (!res) return;
-    const ok = res.results.filter((r) => r.ResultCode === 2).length;
-    const notes = [res.results.some((r) => r.RebootRequired) ? "Restart your PC to finish." : "", ...res.skipped].filter(Boolean);
-    toast(ok === res.results.length && !res.skipped.length ? "ok" : "err", `${ok} of ${picks.length} drivers installed`, notes.join(" "));
+    const ok = res.results.filter((r) => r.Found && r.ResultCode === 2).length;
+    const failed = res.results.filter((r) => !(r.Found && r.ResultCode === 2)).map((r) => `${r.Title || r.Id}: ${r.Found ? `Windows reported error 0x${(Number(r.HResult) >>> 0).toString(16).toUpperCase()}` : "no longer offered by Windows Update"}`);
+    const notes = [res.results.some((r) => r.RebootRequired) ? "Restart your PC to finish." : "", ...failed, ...res.skipped].filter(Boolean);
+    const allGood = res.results.length > 0 && ok === res.results.length && !res.skipped.length;
+    toast(allGood ? "ok" : "err", res.results.length ? `${ok} of ${res.results.length} driver updates installed` : "No drivers were installed", notes.join(" "));
     duScan();
   }
   async function duBackup() {
@@ -747,11 +841,16 @@
   }
   async function duRestore() {
     const d = S.du.items.find((x) => S.du.picked.has(x.id));
-    const file = d.backups[d.backups.length - 1];
-    if (!(await modal({ title: `Restore ${d.name}?`, body: `<p>The driver from <b style="color:var(--text)">${esc(file)}</b> will be installed over the current one.</p>`, confirm: "Restore" }))) return;
+    const scrim = await modal({ title: `Restore ${d.name}?`, confirm: "Restore",
+      body: `<p>Pick the backup to install over the current driver. The newest isn't always the one that worked.</p>
+        <select id="duBackup" style="width:100%">${d.backups.slice().reverse().map((b) => `<option value="${esc(b)}">${esc(b)}</option>`).join("")}</select>` });
+    if (!scrim) return;
+    const file = $("#duBackup", scrim).value;
     const r = await work("drivers", "Restoring driver", () => call("du_restore", d.id, file));
     if (!r) return;
-    toast("ok", `Restored ${r.device}`, `Version ${r.version}${r.reboot_required ? ". Restart to finish." : "."}`);
+    toast(r.verified ? "ok" : "err", r.verified ? `Restored ${r.device}` : `${r.device}: please check`,
+      r.verified ? `Version ${r.version}${r.reboot_required ? ". Restart to finish." : "."}`
+        : `The backup was version ${r.expected}, and Windows now reports ${r.version || "no version"}${r.reboot_required ? ". Restart, then scan again." : "."}`);
     duScan();
   }
 
@@ -761,7 +860,8 @@
     return `<div class="settings">
       <div class="panel about">${bird({})}
         <div><div class="word">nestsweep</div><p>Version ${esc(i.version)}. Free and open source: a cleaner, uninstaller, startup manager and updater for Windows.</p>
-          <div style="display:flex;gap:8px;margin-top:12px"><button class="btn sm" data-url="${esc(i.github)}">${I.github}Source code</button></div></div>
+          <div style="display:flex;gap:8px;margin-top:12px"><button class="btn sm" data-url="${esc(i.github)}">${I.github}Source code</button>
+            <button class="btn sm ghost" data-act="licenses">Licenses</button></div></div>
       </div>
       <div class="panel">
         <div class="set-row"><div class="txt"><b>Administrator rights</b><span>${i.admin ? "Running as administrator. Every tool is available." : "Running as you. Some tools need administrator rights."}</span></div>
@@ -771,7 +871,7 @@
         <div class="set-row"><div class="txt"><b>Backups</b><span>${esc(i.backup_dir)}</span><span style="display:block">Registry exports and driver packages saved before changes.</span></div>
           <button class="btn sm" data-open="backups">${I.folder}Open</button></div>
       </div>
-      <div class="note plain">${I.info}<div>App updates come from winget, and patches and drivers from Windows Update. Nestsweep's own update check asks GitHub for the latest version number and sends nothing about your PC.</div></div>
+      <div class="note plain">${I.info}<div>App updates come from winget, and patches and drivers from Windows Update. Nestsweep's own update check asks GitHub for the latest release and sends nothing about your PC; an update is only installed if it carries Nestsweep's release signature.</div></div>
     </div>`;
   }
 
@@ -838,7 +938,8 @@
     "cc-defaults": () => { S.cc.picked = new Set(S.cc.rules.filter((r) => r.default).map((r) => r.id)); rerender(); },
     "cc-all": () => { S.cc.picked = new Set(S.cc.rules.map((r) => r.id)); rerender(); },
     "cc-none": () => { S.cc.picked.clear(); rerender(); },
-    "un-scan": unScan, "un-remove": unRemove,
+    "un-scan": unScan, "un-remove": unRemove, "rb-empty": rbEmpty,
+    "licenses": async () => { const t = await call("licenses"); modal({ title: "Licenses", wide: true, cancel: "", confirm: "Close", body: `<pre style="white-space:pre-wrap;max-height:60vh;overflow:auto;font-size:12px">${esc(t)}</pre>` }); },
     "po-scan": poScan, "po-sleep": poSleep, "po-wake": () => poWake(false), "po-wake-all": () => poWake(true), "po-ignore": poIgnore,
     "sm-scan": smScan,
     "su-scan": suScan, "su-update": suUpdate,
@@ -863,6 +964,8 @@
     if ((x = el("[data-open]"))) { try { await call("open_path", x.dataset.open); } catch (err) { toast("err", "Couldn't open the folder", err.message); } return; }
     if ((x = el("[data-url]"))) { try { await call("open_url", x.dataset.url); } catch (err) { /* ignore */ } return; }
     if ((x = el("[data-kind]"))) { S.sm.kind = x.dataset.kind; return rerender(); }
+    if ((x = el("[data-qrestore]"))) { try { await quRestore(x.dataset.qrestore); } catch (err) { /* reported */ } return; }
+    if ((x = el("[data-qpurge]"))) { if (updateBlocks("qu-purge")) return showUpdate(); try { await quPurge(x.dataset.qpurge); } catch (err) { /* reported */ } return; }
     if ((x = el("[data-expand]"))) { e.stopPropagation(); S.po.open = S.po.open === x.dataset.expand ? null : x.dataset.expand; return rerender(); }
     if (el("[data-skip]") && updateBlocks("edit")) { e.stopPropagation(); return showUpdate(); }
     if ((x = el("[data-skip]"))) {
@@ -895,7 +998,7 @@
     else if (t.dataset.all === "su") { S.su.picked = t.checked ? new Set(S.su.items.map((p) => p.id)) : new Set(); rerender(); }
     else if (t.dataset.toggle) {
       if (!t.checked && updateBlocks("edit")) { t.checked = true; return showUpdate(); }
-      await smToggle(t.dataset.toggle, t.checked);
+      await smToggle(t.dataset.toggle, t.checked);       // switching on: the backend allows it only as an undo
     }
     else if (t.id === "suPatches") { S.su.patches = t.checked; }
     else if (t.id === "duOnly") { S.du.only = t.checked; rerender(); }
@@ -914,35 +1017,50 @@
     go(location.hash.slice(1) || "overview");
     checkForUpdate();
     await Promise.allSettled([refreshOverview(), loadRules().then(rerender)]);
+    // Fully started: tells Python this version works, so the previous version's kept copy can go.
+    try { await call("app_ready"); } catch (e) { /* best effort */ }
+    if (S.info.update_failed) toast("err", `Nestsweep ${S.info.update_failed.version} didn't start`, "The previous version was put back. Try the update again later, or download it from GitHub.");
+    if (S.info.other_user) toast("err", "Running as a different account", "Windows asked for another administrator's password, so changes to startup apps and temporary files apply to that account, not yours.");
   }
 
   // ------------------------------------------------------------------ updates
-  // A newer release blocks every feature except waking sleeping programs and restoring a driver
-  // backup (both undo earlier changes). The user can close the dialog, but it comes back the next
-  // time they try to use a feature. Releases marked "[optional]" are offered without blocking.
-  // Scans that lead to an undo (finding a sleeping program, a startup item, a driver backup) stay
-  // available too, and so does switching a startup item back on.
-  const ALWAYS_ALLOWED = new Set(["po-wake", "po-wake-all", "po-scan", "du-restore", "du-scan", "sm-scan",
-    "clear-sel", "cc-defaults", "cc-all", "cc-none"]);
+  // A required safety update locks every change. The backend enforces this (Api._gate), so this
+  // is only about showing the dialog early. Scans, analysis and undo stay available: waking
+  // programs, restoring a driver backup, putting a quarantined leftover back, and switching back
+  // on what Nestsweep switched off. A failed install doesn't unlock anything: the user can keep
+  // using the read-only and undo tools, or download the update by hand.
+  const ALWAYS_ALLOWED = new Set(["po-wake", "po-wake-all", "po-scan", "du-restore", "du-scan", "du-backup", "sm-scan",
+    "su-scan", "un-scan", "cc-analyse", "check-all", "licenses", "clear-sel", "cc-defaults", "cc-all", "cc-none"]);
   const updateBlocks = (act) => !!(S.update && S.update.required) && !ALWAYS_ALLOWED.has(act);
 
   async function checkForUpdate() {
     try { S.update = await call("update_status"); } catch (e) { return; }
-    if (S.update && S.update.available) { rerender(); showUpdate(); }
+    if (S.update && (S.update.available || S.update.required)) { rerender(); showUpdate(); }
   }
 
   let updateOpen = false;
-  async function showUpdate() {
+  async function showUpdate(refresh) {
+    if (refresh === true) { try { S.update = await call("update_status"); } catch (e) { /* keep */ } }
     const u = S.update;
-    if (!u || !u.available || updateOpen) return;
+    if (!u || updateOpen) return;
+    if (u.required && !u.available) {
+      updateOpen = true;
+      const go = await modal({ title: "A required safety update is waiting",
+        body: `<p>Nestsweep ${esc(u.latest || "")} fixes something that could harm your PC, but it couldn't be downloaded right now${u.error ? ` (${esc(u.error)})` : ""}. Changes stay locked until it's installed; scans and undo still work.</p>`,
+        confirm: "Open download page", cancel: "Not now" });
+      updateOpen = false;
+      if (go) { try { await call("open_url", u.page); } catch (e) { /* ignore */ } }
+      return;
+    }
+    if (!u.available) return;
     updateOpen = true;
     const notes = u.notes ? `<div class="update-notes">${esc(u.notes)}</div>` : "";
     const scrim = await modal({
       title: `Nestsweep ${u.latest} is ready`,
       body: `<p>You have version ${esc(u.current)}. ${u.required
-        ? "This update is required: Nestsweep's tools stay locked until it's installed, in case it fixes something that could harm your PC. Waking sleeping programs and restoring driver backups still work."
+        ? "This update is required: Nestsweep's tools stay locked until it's installed, in case it fixes something that could harm your PC. Scans and undo (waking programs, restoring driver backups, putting removed leftovers back) still work."
         : "This update is optional."}</p>${notes}
-        <p style="font-size:12.5px">The download is checked against its published checksum before it replaces this copy. Nestsweep restarts when it's done.</p>`,
+        <p style="font-size:12.5px">The download is checked against Nestsweep's release signature before it replaces this copy. Nestsweep restarts when it's done, and puts this version back if the new one doesn't start.</p>`,
       confirm: u.can_install ? "Update now" : "Open download page",
       cancel: "Not now",
     });
@@ -953,11 +1071,10 @@
       await work("update", "Updating Nestsweep", () => call("update_install"), true);
       setStatus("Restarting with the new version…");
     } catch (e) {
-      // Never leave someone locked out of an app that can't update itself: after a failed attempt
-      // the tools unlock for this session, and the banner stays as a reminder.
-      S.update.required = false;
+      // A failed install doesn't unlock changes (the backend wouldn't allow them anyway). Scans and
+      // undo keep working, and the update can be downloaded by hand.
       rerender();
-      toast("err", "The update didn't install", `${e.message} You can keep using this version for now.`,
+      toast("err", "The update didn't install", `${e.message}${u.required ? " Changes stay locked; scans and undo still work." : ""}`,
         { label: "Open download page", run: () => call("open_url", u.page) });
     }
   }

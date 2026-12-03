@@ -18,11 +18,22 @@ from nestsweep import common, custom_clean as cc, driver_updater as du, safety, 
 REPARSE, DIRECTORY = safety.FILE_ATTRIBUTE_REPARSE_POINT, safety.FILE_ATTRIBUTE_DIRECTORY
 
 
+IDENT = (7, 42, 5, 1000)       # what FakeWin32 reports unless told otherwise
+
+
 class FakeWin32:
-    """Stands in for the kernel32 calls: `objects` maps an opened path to (real location, attributes)."""
+    """Stands in for the kernel32 calls: `objects` maps an opened path to (real location, attributes)
+    and, optionally, a third item: the object's identity (volume, file index, size, last write)."""
     def __init__(self, objects, fail=None):
         self.objects, self.fail = objects, fail or set()
         self.deleted, self.closed, self.opened = [], 0, 0
+
+    def open_meta(self, path, is_dir):
+        return self.open(path, is_dir)
+
+    def identity(self, h):
+        o = self.objects[h]
+        return o[2] if len(o) > 2 else IDENT
 
     def open(self, path, is_dir):
         if "open" in self.fail or path not in self.objects:
@@ -132,7 +143,7 @@ class DeleteInsideLogicTest(unittest.TestCase):
         objs = {self.p("a.tmp"): (os.path.join(self.B, "a.tmp"), 0),
                 self.p("x", "important.dll"): (os.path.join(self.E, "important.dll"), 0)}
         fake = FakeWin32(objs)          # the rule folder itself isn't in objs: holding it fails as "in use"
-        fs = [cc.Finding("t", "file", self.p(n), 5, self.base, self.B) for n in ("a.tmp", os.path.join("x", "important.dll"))]
+        fs = [cc.Finding("t", "file", self.p(n), 5, self.base, self.B, IDENT) for n in ("a.tmp", os.path.join("x", "important.dll"))]
         with mock.patch.object(cc, "_still_safe", lambda f: True), mock.patch.object(common, "journal_add"):
             stats = self.run_with(fake, cc.clean, fs)
         self.assertEqual((stats["files"], stats["errors"]), (1, 1))
@@ -144,8 +155,8 @@ class DeleteInsideLogicTest(unittest.TestCase):
                 self.p("x", "important.dll"): (os.path.join(self.E, "important.dll"), 0),
                 self.p("b.tmp"): (os.path.join(self.B, "b.tmp"), 0)}
         fake = FakeWin32(objs)
-        fs = [cc.Finding("t", "file", self.p(n), 5, self.base, self.B) for n in ("a.tmp", os.path.join("x", "important.dll"), "b.tmp")]
-        fs.append(cc.Finding("t", "file", self.p("c.tmp"), 5, self.base, ""))      # never identified: refused
+        fs = [cc.Finding("t", "file", self.p(n), 5, self.base, self.B, IDENT) for n in ("a.tmp", os.path.join("x", "important.dll"), "b.tmp")]
+        fs.append(cc.Finding("t", "file", self.p("c.tmp"), 5, self.base, "", IDENT))      # never identified: refused
         with mock.patch.object(cc, "_still_safe", lambda f: True), mock.patch.object(common, "journal_add"):
             stats = self.run_with(fake, cc.clean, fs)
         self.assertEqual((stats["files"], stats["errors"]), (2, 2))
@@ -267,18 +278,6 @@ class InstallLocationTest(unittest.TestCase):
 
 
 class UpdateSourceTest(unittest.TestCase):
-    def rel(self, base):
-        return {"tag_name": "v9.0.0", "body": "", "assets": [
-            {"name": n, "browser_download_url": f"{base}/v9.0.0/{n}"} for n in (updater.EXE_ASSET, updater.SUM_ASSET)]}
-
-    def test_only_this_repos_release_files_are_offered(self):
-        self.assertTrue(updater.release_info(self.rel(updater.RELEASE_DOWNLOAD.rstrip("/")), "1.0.0")["available"])
-        for base in ("https://github.com/someone/nestsweep/releases/download",
-                     "https://github.com/afkbirdgames/nestsweep-fork/releases/download",
-                     "https://objects.githubusercontent.com/x",
-                     "https://github.com/afkbirdgames/nestsweep/releases/download/../../../someone/x"):
-            self.assertFalse(updater.release_info(self.rel(base), "1.0.0")["available"], base)
-
     def test_other_urls_are_never_fetched(self):
         for url in ("https://github.com/someone/nestsweep/releases/download/v9/Nestsweep.exe",
                     "https://objects.githubusercontent.com/Nestsweep.exe",
@@ -286,17 +285,25 @@ class UpdateSourceTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 updater._get(url, 1, 10)
 
-    def test_install_refuses_a_foreign_url_even_if_marked_available(self):
-        info = {"available": True, "latest": "9.0.0", "exe_url": "https://github.com/someone/x/releases/download/v9/Nestsweep.exe",
-                "sum_url": updater.RELEASE_DOWNLOAD + "v9/Nestsweep.exe.sha256"}
-        with mock.patch.object(common, "FROZEN", True), self.assertRaises(RuntimeError):
-            updater.install(info)
+    def test_install_refuses_unverified_or_foreign_updates(self):
+        good = {"available": True, "verified": True, "latest": "9.0.0", "sha256": "a" * 64, "size": 2_000_000,
+                "exe_url": updater.RELEASE_DOWNLOAD + "v9.0.0/Nestsweep.exe"}
+        for bad in ({"verified": False}, {"exe_url": "https://github.com/someone/x/releases/download/v9/Nestsweep.exe"},
+                    {"sha256": "nothex"}, {"size": 10}):
+            with mock.patch.object(common, "FROZEN", True), mock.patch.object(updater, "_get") as get, \
+                    self.assertRaises(RuntimeError):
+                updater.install({**good, **bad})
+            get.assert_not_called()
 
-    def test_old_copy_is_removed_only_once_the_ui_has_loaded(self):
+    def test_old_copy_is_removed_only_once_the_ui_has_fully_loaded(self):
         src = Path(updater.__file__).with_name("app.py").read_text(encoding="utf-8")
-        self.assertNotIn("cleanup_old", src.split("def main")[1])
+        self.assertNotIn("mark_healthy", src)
         api_src = Path(updater.__file__).with_name("api.py").read_text(encoding="utf-8")
-        self.assertIn("updater.cleanup_old()", api_src.split("def app_info")[1].split("@_endpoint")[0])
+        self.assertIn("updater.mark_healthy()", api_src.split("def app_ready")[1].split("@_endpoint")[0])
+        self.assertNotIn("mark_healthy", api_src.split("def app_info")[1].split("def app_ready")[0])
+        js = Path(updater.__file__).with_name("ui").joinpath("app.js").read_text(encoding="utf-8")
+        boot = js.split("async function boot()")[1].split("\n  }")[0]
+        self.assertLess(boot.index("refreshOverview"), boot.index('call("app_ready")'))
 
 
 class DriverMatchTest(unittest.TestCase):

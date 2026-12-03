@@ -9,7 +9,9 @@ Rules live in rules.ini (a winapp2-style format):
   FileKeyN=<folder>|<mask;mask>[|RECURSE|REMOVESELF]
   RegKeyN=<HIVE\\key>[|<value>]
   ExcludeKeyN=FILE|<path>   or   PATH|<folder>[|<mask>]
-  ActionN=EmptyRecycleBin | CleanClipboard | CleanDNSCache | RemoveEmptyDirectories|<folder>
+  ActionN=CleanClipboard | CleanDNSCache | RemoveEmptyDirectories|<folder>
+                                (emptying the Recycle Bin is never a rule: it is its own operation,
+                                 empty_recycle_bin, with its own confirmation)
   ActiveProcesses=a.exe,b.exe   app must be closed first
   MinAgeHours=48                skip files created or changed more recently
   [Rule Vars]  NAME=path,path    referenced as <NAME> inside paths
@@ -19,6 +21,11 @@ an unset environment variable is skipped, recursive rules refuse dangerous base 
 safety.cleanup_base_ok), and every item is deleted through a handle whose real location is
 checked first (safety.delete_inside) while its rule folder is held open (safety.PinnedFolder), so a
 folder swapped for a junction mid-clean can't redirect it.
+
+The approved plan is the limit: analyse() records each item's identity (safety.file_identity), the
+user approves that list, and clean() deletes only those objects, each checked again right before
+it is deleted. A file that was replaced, changed or created after the scan is left alone; nothing
+is re-scanned between the confirmation and the deletion.
 """
 from __future__ import annotations
 
@@ -65,6 +72,7 @@ class Finding:
     size: int = 0
     base: str = ""     # the rule folder this file/dir was found under
     base_id: str = ""  # that folder's real location when it was scanned (safety.folder_id)
+    ident: tuple | None = None   # what the file/dir was when scanned (safety.file_identity)
 
 
 # ------------------------------------------------------------- variables
@@ -150,11 +158,18 @@ def _glob_dirs(folder: str) -> list[str]:
 
 
 def _temp_base_ok(spec: str, base: str) -> bool:
-    """A rule built on %TEMP%/%TMP% only runs if that variable really points at a Temp folder,
-    so TEMP=D:\\Work can never be emptied."""
+    """A rule built on %TEMP%/%TMP% only runs when that variable is Windows' own per-user temp
+    folder (%LOCALAPPDATA%\\Temp, or its numbered Remote Desktop session subfolder). A custom
+    TEMP (D:\\Work, Documents\\Project\\Temp, C:\\Temp) is never emptied in bulk: it may hold
+    the user's own files, and leaving some junk behind is fine."""
     if not spec.upper().startswith(("%TEMP%", "%TMP%")):
         return True
-    return os.path.basename(safety.norm(base)) in ("temp", "tmp")
+    local = os.environ.get("LOCALAPPDATA")
+    if not local:
+        return False
+    default = safety.norm(os.path.join(local, "Temp"))
+    b = safety.norm(base)
+    return bool(default) and (b == default or bool(re.fullmatch(re.escape(default) + r"\\\d{1,3}", b)))
 
 
 # ------------------------------------------------------------- parsing
@@ -271,16 +286,22 @@ def _scan_file_key(r: Rule, folder: str, masks: list[str], flags: set[str], out:
                         st = os.stat(p)
                         if r.min_age_hours and max(st.st_mtime, st.st_ctime) > newest:
                             continue
-                        out.append(Finding(r.id, "file", p, st.st_size, base, base_id))
+                        ident = safety.file_identity(p)
                     except OSError:
-                        pass
+                        continue                  # can't be identified, so it can't be in the plan
+                    out.append(Finding(r.id, "file", p, ident[2], base, base_id, ident))
         if "REMOVESELF" in flags and not safety.is_protected_dir(base):
-            # deepest first so empty parents can be removed after their children
-            for d in sorted(dirs_seen, key=len, reverse=True):
-                out.append(Finding(r.id, "dir", d, 0, base, base_id))
+            dirs = dirs_seen                  # deepest first so empty parents go after their children
         elif recurse:
-            for d in sorted(dirs_seen[1:], key=len, reverse=True):
-                out.append(Finding(r.id, "dir", d, 0, base, base_id))
+            dirs = dirs_seen[1:]
+        else:
+            dirs = []
+        for d in sorted(dirs, key=len, reverse=True):
+            try:
+                ident = safety.file_identity(d, is_dir=True)
+            except OSError:
+                continue
+            out.append(Finding(r.id, "dir", d, 0, base, base_id, ident))
 
 
 def _scan_reg_key(r: Rule, key: str, value: str | None, out: list[Finding]) -> None:
@@ -296,12 +317,35 @@ def _scan_reg_key(r: Rule, key: str, value: str | None, out: list[Finding]) -> N
         out.append(Finding(r.id, "reg", f"{key}|{value}"))
 
 
-def recycle_bin_size() -> int:
+def recycle_bin_info() -> dict:
+    """{"items": n, "bytes": n} across every drive's Recycle Bin."""
     class SHQUERYRBINFO(ctypes.Structure):
         _fields_ = [("cbSize", wintypes.DWORD), ("i64Size", ctypes.c_longlong), ("i64NumItems", ctypes.c_longlong)]
     info = SHQUERYRBINFO(ctypes.sizeof(SHQUERYRBINFO))
-    ctypes.windll.shell32.SHQueryRecycleBinW(None, ctypes.byref(info))
-    return info.i64Size
+    hr = ctypes.windll.shell32.SHQueryRecycleBinW(None, ctypes.byref(info))
+    if hr & 0xFFFFFFFF:
+        raise OSError(f"Windows couldn't read the Recycle Bin (0x{hr & 0xFFFFFFFF:08X})")
+    return {"items": int(info.i64NumItems), "bytes": int(info.i64Size)}
+
+
+def empty_recycle_bin(approved_items: int, approved_bytes: int) -> dict:
+    """Permanently empty the Recycle Bin, but only if it still holds exactly what the user saw
+    when they approved it. Raises if it changed or if Windows reports a failure."""
+    now = recycle_bin_info()
+    if now["items"] == 0:
+        return {"items": 0, "bytes": 0}
+    if (now["items"], now["bytes"]) != (approved_items, approved_bytes):
+        raise ChangedError("The Recycle Bin changed since you looked at it, so it wasn't emptied. Check it again.")
+    SHERB_NOCONFIRMATION, SHERB_NOPROGRESSUI, SHERB_NOSOUND = 1, 2, 4
+    hr = ctypes.windll.shell32.SHEmptyRecycleBinW(None, None, SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI | SHERB_NOSOUND)
+    if hr & 0xFFFFFFFF:
+        raise OSError(f"Windows couldn't empty the Recycle Bin (0x{hr & 0xFFFFFFFF:08X})")
+    common.journal_add("custom_clean", "recyclebin", "empty", now)
+    return now
+
+
+class ChangedError(RuntimeError):
+    """What the user approved no longer matches what is there."""
 
 
 def analyse(rule_ids: list[str] | None = None, progress=None) -> list[Finding]:
@@ -317,8 +361,8 @@ def analyse(rule_ids: list[str] | None = None, progress=None) -> list[Finding]:
         for key, value in r.reg_keys:
             _scan_reg_key(r, key, value, out)
         for a in r.actions:
-            size = recycle_bin_size() if a.split("|")[0] == "EmptyRecycleBin" else 0
-            out.append(Finding(r.id, "action", a, size))
+            if a.split("|")[0] in ACTIONS:
+                out.append(Finding(r.id, "action", a, 0))
     return out
 
 
@@ -337,18 +381,25 @@ def running_blockers(rule_ids: list[str]) -> dict[str, list[str]]:
 
 # ------------------------------------------------------------- cleaning
 
+ACTIONS = ("CleanClipboard", "CleanDNSCache", "RemoveEmptyDirectories")
+
+
 def _run_action(action: str) -> None:
+    """Raises OSError when the action didn't happen, so it is never counted as done."""
     name, _, arg = action.partition("|")
-    if name == "EmptyRecycleBin":
-        SHERB_NOCONFIRMATION, SHERB_NOPROGRESSUI, SHERB_NOSOUND = 1, 2, 4
-        ctypes.windll.shell32.SHEmptyRecycleBinW(None, None, SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI | SHERB_NOSOUND)
-    elif name == "CleanClipboard":
+    if name == "CleanClipboard":
         u = ctypes.windll.user32
-        if u.OpenClipboard(None):
-            u.EmptyClipboard()
+        if not u.OpenClipboard(None):
+            raise OSError("the clipboard is in use by another program")
+        try:
+            if not u.EmptyClipboard():
+                raise OSError("Windows couldn't clear the clipboard")
+        finally:
             u.CloseClipboard()
     elif name == "CleanDNSCache":
-        common.run(["ipconfig", "/flushdns"])
+        cp = common.run(["ipconfig", "/flushdns"])
+        if cp.returncode != 0:
+            raise OSError((cp.stdout or cp.stderr).strip() or f"ipconfig exited {cp.returncode}")
     elif name == "RemoveEmptyDirectories":
         for root_dir in arg.split("|"):
             top = expand(root_dir)
@@ -370,7 +421,8 @@ def _run_action(action: str) -> None:
 
 
 def clean(findings: list[Finding], progress=None) -> dict:
-    stats = {"files": 0, "bytes": 0, "errors": 0, "skipped_in_use": 0}
+    """Delete exactly these findings (an approved plan from analyse), nothing else."""
+    stats = {"files": 0, "bytes": 0, "errors": 0, "skipped_in_use": 0, "changed": 0}
     backed_up = set()
     for key in {f.target.split("|")[0] for f in findings if f.kind == "reg"}:
         if common.reg_export(key, "cleanup_" + key):
@@ -398,6 +450,8 @@ def clean(findings: list[Finding], progress=None) -> dict:
                     pins.release()            # our hold on a folder mustn't block the action
                     _run_action(f.target)
                     stats["bytes"] += f.size
+            except safety.ChangedSinceScan:
+                stats["changed"] += 1
             except PermissionError:
                 stats["skipped_in_use"] += 1
             except OSError:
@@ -442,15 +496,15 @@ class _Pins:
 def _delete_item(f: Finding, pins: _Pins, stats: dict) -> None:
     """Delete one scanned file or folder through safety.delete_inside, with its rule folder pinned
     (checked to be the folder that was scanned, then held open so it can't be swapped)."""
-    if not _still_safe(f) or not f.base_id:
+    if not _still_safe(f) or not f.base_id or not f.ident:
         raise OSError(f"{f.target} failed the safety re-check")
     is_dir = f.kind == "dir"
     if is_dir and safety.norm(f.target) == safety.norm(f.base):
         pins.release()                        # REMOVESELF: the rule folder itself; let go of it first
-        safety.delete_inside(f.target, f.base_id, is_dir=True, may_be_base=True)
+        safety.delete_inside(f.target, f.base_id, is_dir=True, may_be_base=True, expect=f.ident)
         return
     pins.hold(f.base, f.base_id)
-    safety.delete_inside(f.target, f.base_id, is_dir=is_dir)
+    safety.delete_inside(f.target, f.base_id, is_dir=is_dir, expect=f.ident)
     if not is_dir:
         stats["files"] += 1
         stats["bytes"] += f.size
@@ -465,10 +519,13 @@ def _still_safe(f: Finding) -> bool:
 
 
 def summarize(findings: list[Finding]) -> dict[str, dict]:
+    """Per rule: item count, size, and the real folders the items are in (shown before cleaning)."""
     out: dict[str, dict] = {}
     for f in findings:
-        s = out.setdefault(f.rule_id, {"items": 0, "bytes": 0})
+        s = out.setdefault(f.rule_id, {"items": 0, "bytes": 0, "roots": []})
         if f.kind != "dir":
             s["items"] += 1
         s["bytes"] += f.size
+        if f.base and f.base not in s["roots"]:
+            s["roots"].append(f.base)
     return out

@@ -9,18 +9,23 @@ and drivers up to date.
 ## Download
 
 Get `Nestsweep.exe` from the [latest release](https://github.com/afkbirdgames/nestsweep/releases/latest)
-and run it. There's no installer and no account. Each release lists the exe's SHA-256 so you
-can check your download.
+and run it. There's no installer and no account. Each release carries `Nestsweep.release.json`, a
+manifest signed with the project's release key (fingerprint: *published here with the first
+signed release*), naming the exe's exact SHA-256 and size. To check a download by hand:
+`python tools/release_sign.py verify --manifest Nestsweep.release.json --exe Nestsweep.exe`.
 
 Nestsweep keeps itself up to date. At startup it asks GitHub for the latest release; that request
-is the only thing it sends, and it contains nothing about your PC. When a newer version exists,
-the tools stay locked until you install it, in case it fixes something that could cause harm.
-Undo actions always keep working: waking sleeping programs, switching startup items back on, and
-restoring driver backups. If an update can't install (no write access, antivirus, no internet),
-the tools unlock for that session so nobody is stuck. The update is checked
-against its published SHA-256 and, once releases are code-signed, against the publisher's
-signature before it replaces the running copy. Maintainers can put `[optional]` in a release's
-notes to offer an update without locking anything.
+is the only thing it sends, and it contains nothing about your PC. An update is only installed if
+its manifest carries the release signature and the exe matches it exactly, so someone who got
+into the GitHub account or the build pipeline still couldn't push a program to your PC. Older
+releases can't be passed off as new ones.
+
+When a release is marked as a required safety update, changes stay locked until you install it,
+even offline and even if an install attempt fails. Scans and undo keep working: waking sleeping
+programs, switching back on what Nestsweep switched off, restoring driver backups and putting
+removed leftovers back. If the update can't install, the app links to the download page. The
+previous version is kept until the new one has fully started, and put back automatically if it
+doesn't.
 
 Needs Windows 10 (1809 or later) or Windows 11 with the Microsoft Edge WebView2 Runtime, which
 Windows 11 and current Windows 10 already include.
@@ -45,9 +50,12 @@ installed for all users.
 
 Nestsweep is built to leave something behind rather than delete the wrong thing.
 
-- **Updates are verified.** Only this repository's own release downloads are accepted, the file
-  must match the release's SHA-256, and a signed copy only accepts an update signed by the same
-  publisher. The previous version is kept until the new one's window has opened.
+- **Updates are verified.** Only this repository's own release downloads are accepted, every
+  redirect is checked before it's followed, the release manifest must carry the project's Ed25519
+  signature, and the exe must match the signed hash and size. The previous version is kept until
+  the new one has fully started.
+- **One change at a time.** Only one copy of Nestsweep runs at once, and a second change waits
+  for the first to finish.
 - **Everything is recorded.** Changes go into a journal at `%LOCALAPPDATA%\Nestsweep\state.db`.
   Registry keys, and the settings of leftover services and scheduled tasks, are exported to
   `%LOCALAPPDATA%\Nestsweep\backups` before they're deleted, and anything that can't be exported
@@ -60,37 +68,54 @@ Nestsweep is built to leave something behind rather than delete the wrong thing.
   - It deletes each item through a handle and checks where that handle really points first, so
     a folder swapped for a junction mid-clean can't redirect a delete (important when running as
     administrator over shared folders like `C:\Windows\Temp`).
-  - It never empties a profile folder, even one called `TEMP` (Windows' temporary profile).
-  - Temp files created or changed in the last 48 hours are left alone, and emptying the Recycle
-    Bin is off unless you tick it.
+  - It never empties a profile folder, even one called `TEMP` (Windows' temporary profile), or
+    anything inside personal folders, even a `%TEMP%` redirected there. The temp-files rule only
+    runs on Windows' own temp folder; a custom `TEMP` is left alone.
+  - Clean deletes only what the last analysis listed and you approved. Each file is checked to be
+    the very same, unchanged file right before it's deleted; anything changed or created since is
+    left alone. The confirmation shows the real folders involved.
+  - Temp files created or changed in the last 48 hours are left alone.
+  - Emptying the Recycle Bin is never part of a cleanup. It has its own button and confirmation,
+    and only empties exactly what you were shown.
+- **Dialogs** open with the focus on Cancel, so pressing Enter by habit never confirms a change.
 - **Uninstaller**
-  - It only looks for leftovers when the program really is gone. If you cancel the vendor
-    uninstaller, nothing is swept.
+  - It only looks for leftovers when the vendor uninstaller reported success and the program
+    really is gone. If you cancel it, it fails, it's still running or it needs a restart, nothing
+    is swept.
+  - Programs installed just for your account (and Store apps) are never uninstalled while
+    Nestsweep runs as administrator.
   - It ignores install folders that are relative, on a network share, too broad or shared with
     another program, anything inside Windows, and Microsoft services and tasks.
-  - Only items that clearly belonged to the program come pre-ticked. An install folder is only
-    pre-ticked when it's inside Program Files, never in Documents, Desktop or a folder like
-    `D:\Games`, and not when it's named after the publisher (`C:\Program Files\Acme`) or another
-    program from the same publisher doesn't say where it lives. Nothing inside anyone's personal
-    folders is ever pre-ticked.
-  - Leftover folders and shortcuts go to the **Recycle Bin**, so they can be restored.
+  - Only the program's own registered install folder can come pre-ticked, and only when it's
+    inside Program Files, never in Documents, Desktop or a folder like `D:\Games`, and not when
+    it's named after the publisher (`C:\Program Files\Acme`) or another program from the same
+    publisher doesn't say where it lives. Everything found by name is unticked.
+  - Every item is checked again right before removal (same folder, same service program, same
+    task program).
+  - Leftover folders and shortcuts are moved to Nestsweep's **quarantine** on the same drive, not
+    deleted, and can be put back from the Uninstaller page. Something that can't be moved there
+    is left in place.
 - **Sleep mode and Startup** never touch Microsoft, svchost, Windows-folder or protected
   (anti-malware) services, or tasks under `\Microsoft\`. Security software (anything Windows
   Security Center reports, plus antivirus, firewall, VPN and backup tools), audio and touchpad
   helpers are never offered for sleep. Startup entries are switched off, never deleted.
 - **Drivers**
-  - Only drivers newer than the installed one are offered, and nothing is pre-selected.
-  - A driver is matched to a device by one of that device's exact hardware IDs, and both the
-    device and the driver must be in a class that's allowed below.
-  - Drivers for storage controllers, chipset/system devices, firmware, network adapters, USB
-    controllers, keyboards and mice are never updated from here, because a bad one can stop
-    Windows from starting or leave the PC without input or internet.
-  - A System Restore point is created and confirmed first. If Windows won't make one, nothing
-    is installed unless you tick "I understand" and choose to continue.
-  - Each third-party driver is backed up with `pnputil`. A device whose backup fails is
-    skipped.
-  - Backups are kept in an administrators-only folder (`%ProgramData%\Nestsweep\DriverBackups`)
-    and checked against their recorded SHA-256 before they're restored.
+  - Only display, sound/video, camera, printer and monitor drivers are updated here. Everything
+    else (storage, chipset, firmware, network, USB, Bluetooth, keyboards, mice, unknown classes)
+    is left to Windows Update and the PC maker, because a bad one can stop Windows from starting
+    or leave the PC without input or internet.
+  - Only drivers with a known date newer than the installed one are offered; nothing is
+    pre-selected.
+  - One driver package can install on several devices. Every device it matches is listed before
+    you approve, checked again right before installing, and must be eligible and backed up; the
+    exact package revision you saw is the one installed.
+  - A System Restore point is created and confirmed first. Without one (you can choose to
+    continue), only devices whose own driver was exported first are updated.
+  - Backups are kept in `%ProgramData%\Nestsweep\DriverBackups`, whose permissions are checked to
+    be administrators-only before every backup and restore, and checked against their recorded
+    SHA-256 before they're restored. You pick which backup to restore. A restore that would also
+    change another device with the same hardware ID is refused (use Device Manager's Roll Back
+    Driver for that), and the installed version is read back afterwards.
 - **Commands**
   - Windows tools are always run from System32.
   - Names that come from the system, such as task or package names, are passed to PowerShell
@@ -116,9 +141,10 @@ Add `--debug` to open the WebView developer tools. The UI is plain HTML, CSS and
 ./build.ps1        # creates .venv-build, installs the pinned dependencies, runs PyInstaller -> dist\Nestsweep.exe
 ```
 
-Every push runs `.github/workflows/build.yml` on a Windows runner: tests, then a build. Publishing
-a GitHub release (for example tag `v1.0.0`) does the same and attaches `Nestsweep.exe` and its
-SHA-256 checksum to that release.
+Every push runs `.github/workflows/build.yml` on a Windows runner: hash-checked dependencies,
+tests, then a build. Pushing a `v*` tag also records a build-provenance attestation and attaches
+the exe to a **draft** release; the maintainer signs the release manifest on their own PC and
+publishes it. See [RELEASING.md](RELEASING.md).
 
 ## Tests
 
@@ -130,4 +156,5 @@ The tests only touch files and registry values they create themselves.
 
 ## License
 
-[MIT](LICENSE). Bundled components are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+[MIT](LICENSE). Bundled components are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md);
+their full license texts are bundled into the exe (Settings > Licenses).

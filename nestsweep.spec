@@ -3,6 +3,12 @@ from pathlib import Path
 
 ui = Path("nestsweep/ui")
 datas = [("nestsweep/rules.ini", "nestsweep")]
+# License notices travel inside the exe (Settings > Licenses shows them). The full texts are
+# generated from the build environment first: python tools/gen_notices.py
+_notices = Path("generated/THIRD_PARTY_LICENSES.txt")
+if not _notices.is_file():
+    raise SystemExit("generated/THIRD_PARTY_LICENSES.txt is missing: run python tools/gen_notices.py first")
+datas += [("LICENSE", "nestsweep"), ("THIRD_PARTY_NOTICES.md", "nestsweep"), (str(_notices), "nestsweep")]
 for f in ui.rglob("*"):
     if f.is_file() and "dev" not in f.relative_to(ui).parts:        # dev/mock.js is for browser previews only
         datas.append((str(f), str(Path("nestsweep") / f.parent.relative_to("nestsweep"))))

@@ -8,7 +8,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from . import common, windows_update
+from . import common, safety, windows_update
 
 
 @dataclass
@@ -29,15 +29,44 @@ _WINGET_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*$")
 
 
 def winget_path() -> str | None:
-    """winget is an App Installer alias in the user's WindowsApps folder. Use that exact path,
-    never a PATH/current-folder lookup, so a planted winget.exe can't run elevated."""
+    """Where winget.exe is, never found through PATH or the current folder.
+
+    Normally that's the App Installer alias in the user's WindowsApps folder. When Nestsweep runs as
+    administrator it uses the real winget.exe inside App Installer's package folder under
+    %ProgramFiles%\\WindowsApps instead: only Windows can write there, whereas the alias folder is
+    writable by the user, and whatever is there would run with admin rights."""
     import os
+    if common.is_admin():
+        return _packaged_winget()
     alias = os.path.join(os.environ.get("LOCALAPPDATA", ""), "Microsoft", "WindowsApps", "winget.exe")
     return alias if os.environ.get("LOCALAPPDATA") and os.path.exists(alias) else None
 
 
+def _packaged_winget() -> str | None:
+    import os
+    try:
+        rows = common.powershell_json("Get-AppxPackage -Name Microsoft.DesktopAppInstaller |"
+                                      " Select-Object InstallLocation", timeout=60)
+    except Exception:
+        return None
+    pf = os.environ.get("ProgramW6432") or os.environ.get("ProgramFiles") or ""
+    store = os.path.join(pf, "WindowsApps")
+    for r in rows:
+        exe = os.path.join(r.get("InstallLocation") or "", "winget.exe")
+        if pf and safety.is_under(exe, store) and os.path.isfile(exe) and not safety.is_reparse(exe):
+            return exe
+    return None
+
+
 def winget_available() -> bool:
     return winget_path() is not None
+
+
+class UnreadableOutput(RuntimeError):
+    """winget printed a table Nestsweep can't read (usually a non-English Windows)."""
+
+
+ENGLISH_COLUMNS = ("Name", "Id", "Version", "Available")
 
 
 def _parse_winget_table(text: str) -> list[dict]:
@@ -51,6 +80,11 @@ def _parse_winget_table(text: str) -> list[dict]:
     else:
         return []
     cols = [(m.group(0).strip(), m.start()) for m in re.finditer(r"\S+\s*", header)]
+    if not all(c in [n for n, _ in cols] for c in ENGLISH_COLUMNS):
+        # Column titles are translated on non-English Windows, and guessing which column is the
+        # version could install or skip the wrong thing. Say so instead of showing "no updates".
+        raise UnreadableOutput("winget's list couldn't be read on this Windows display language, "
+                               "so app updates weren't checked.")
     rows = []
     for l in lines[i + 1:]:
         if not l.strip() or re.match(r"^\d+ (upgrades?|packages?) ", l) or l.startswith(("The following", "No ")):
@@ -68,6 +102,9 @@ def scan_apps() -> list[Product]:
         raise FileNotFoundError("winget (App Installer) is not installed")
     cp = common.run([winget_path(), "upgrade", "--accept-source-agreements",
                      "--disable-interactivity"], timeout=300)
+    if cp.returncode != 0 and not re.search(r"^-{10,}$", cp.stdout, re.M):
+        raise RuntimeError(f"winget couldn't list updates (exit code {cp.returncode}): "
+                           f"{(cp.stdout or cp.stderr).strip()[-300:]}")
     skipped = common.setting_get("su_skipped", {})
     ignored = set(common.setting_get("su_ignored", []))
     out = []
@@ -83,11 +120,15 @@ def scan_apps() -> list[Product]:
 
 
 def scan_patches() -> list[Product]:
+    """Only updates Windows itself would pick (not optional, not browse-only extras such as
+    feature or preview updates), so this list really is missing patches."""
     out = []
     for u in windows_update.search("Software"):
+        if u.get("Optional") or u.get("BrowseOnly"):
+            continue
         sev = (u.get("Severity") or "").lower() or ("low" if u.get("Optional") else "moderate")
-        out.append(Product(u["Id"], u["Title"], "", "KB" + u["KB"] if u.get("KB") else "", "Windows Update",
-                           "windows-patch", sev, int(u.get("Size") or 0)))
+        out.append(Product(f'{u["Id"]}#{int(u.get("Rev") or 0)}', u["Title"], "", "KB" + u["KB"] if u.get("KB") else "",
+                           "Windows Update", "windows-patch", sev, int(u.get("Size") or 0)))
     return out
 
 
@@ -110,8 +151,15 @@ def update(products: list[Product], progress=None) -> list[Product]:
         if not _WINGET_ID.match(p.id):
             p.status = "failed"
             continue
-        cp = common.run([winget_path(), "upgrade", "--id", p.id, "--exact", "--silent", "--disable-interactivity",
-                         "--accept-package-agreements", "--accept-source-agreements"], timeout=3600)
+        if not p.available_version or not re.fullmatch(r"[\w.+-]{1,64}", p.available_version):
+            p.status = "failed"
+            continue
+        # The exact version and source the user approved, not whatever is newest by now.
+        cmd = [winget_path(), "upgrade", "--id", p.id, "--exact", "--version", p.available_version,
+               "--silent", "--disable-interactivity", "--accept-package-agreements", "--accept-source-agreements"]
+        if p.source and re.fullmatch(r"[\w.-]{1,40}", p.source):
+            cmd += ["--source", p.source]
+        cp = common.run(cmd, timeout=3600)
         out = cp.stdout.lower()
         if cp.returncode == 0:
             p.status = "need_reboot_to_finish" if "restart" in out else "successfully_updated"
@@ -121,15 +169,20 @@ def update(products: list[Product], progress=None) -> list[Product]:
     if patches:
         if progress:
             progress(len(apps), len(products), "Windows patches")
-        results = {r["Id"]: r for r in windows_update.install([p.id for p in patches])}
+        pairs = []
+        for p in patches:
+            uid, _, rev = p.id.partition("#")
+            pairs.append((uid, int(rev or 0)))
+        results = {f'{r["Id"]}#{r["Rev"]}': r for r in windows_update.install(pairs)}
         for p in patches:
             r = results.get(p.id)
-            if not r:
-                p.status = "failed"
+            if not r or not r.get("Found"):
+                p.status = "failed"            # no longer offered in that exact revision
                 continue
             p.status = windows_update.RESULT.get(r["ResultCode"], "failed")
-            if r.get("RebootRequired"):
+            if r.get("RebootRequired") and p.status in ("successfully_updated", "succeeded_with_errors"):
                 p.status = "need_reboot_to_finish"
+            common.journal_add("software_updater", p.id, "update", {"status": p.status, "hresult": r.get("HResult")})
     return products
 
 
