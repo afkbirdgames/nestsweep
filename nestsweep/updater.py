@@ -382,6 +382,14 @@ def _previous_in_place(r: dict) -> bool:
     return bool(want) and cur.is_file() and not cur.is_symlink() and _sha256_file(cur) == want
 
 
+def _old_is_previous(r: dict) -> bool:
+    """exe.old is verifiably the previous exe: same SHA-256 as recorded before the swap. Checked
+    before anything acts on it (rollback, self-restore, finishing)."""
+    old = Path(str(r.get("old") or ""))
+    want = r.get("from_sha256")
+    return bool(want) and old.is_file() and not old.is_symlink() and _sha256_file(old) == want
+
+
 def _retire_failed(state: State, exe: str) -> None:
     """Remove Nestsweep.exe.failed only if a rollback recorded it (its path and hash) before moving
     the failed build there. Any other .failed is left alone: it may be someone's only copy."""
@@ -576,8 +584,7 @@ def recover(state: State | None = None, healthy: bool = False, exe: str | None =
     if not _same_path(exe, str(cur)):
         if _same_path(exe, str(old)) and version == r.get("from") and not cur.exists():
             # A crash between the two renames left only exe.old: it puts itself back, then clears.
-            if common.instance_lock_handle() is None or not r.get("from_sha256") or \
-                    _sha256_file(old) != r["from_sha256"]:
+            if common.instance_lock_handle() is None or not _old_is_previous(r):
                 return r
             os.replace(old, cur)
             if not _previous_in_place(r):
@@ -613,8 +620,10 @@ def _finish(r: dict, state: State) -> dict | None:
     cur = Path(r["exe"])
     if not _same_path(r["old"], str(old_path(cur))):
         return r                                       # not a record this code wrote: leave it
+    # Only the verified previous exe is removed. Anything else named exe.old is left in place (the
+    # record can go: a self-checked build is running); a later update asks for it to be moved.
     try:
-        if old_path(cur).exists():
+        if old_path(cur).exists() and _old_is_previous(r):
             old_path(cur).unlink()
     except OSError:
         return r
@@ -757,6 +766,13 @@ def rollback(pending: dict, proc=None, state: State | None = None, launch=True) 
     cur, old = Path(pending["exe"]), Path(pending["old"])
     if not _same_path(str(old), str(old_path(cur))):
         return False             # not a record this code wrote; touch nothing, keep it
+    # Before stopping anything or renaming any file: exe.old must verifiably be the previous exe,
+    # or (exe.old already gone) the previous exe must already be at the main path.
+    if old.exists() or old.is_symlink():
+        if not _old_is_previous(pending):
+            return False         # unidentified exe.old: touch nothing, keep the record
+    elif not _previous_in_place(pending):
+        return False
     if proc is not None and proc.poll() is None:
         common.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], timeout=30)
         try:

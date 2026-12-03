@@ -140,12 +140,53 @@ def _load(root: Path) -> list[dict]:
         raise
     except OSError as e:
         raise QuarantineDamaged(path, str(e))
+    return _parse(path, raw)
+
+
+KINDS = ("folder", "shortcut")
+
+
+def _record_problem(e) -> str | None:
+    """Why a record can't be used, or None. The fields every safety decision relies on must be
+    there and well formed. Records from earlier builds without an identity are legitimate (shown
+    as unverifiable); an identity that is present must be well formed."""
+    if not isinstance(e, dict):
+        return "an entry isn't a record"
+    if not (isinstance(e.get("id"), str) and _ID.match(e["id"])):
+        return "a record has no valid id"
+    for field in ("original", "stored"):
+        if not (isinstance(e.get(field), str) and e[field].strip()):
+            return f"a record has no {field} location"
+    if not os.path.basename(e["original"].rstrip("\\/")):
+        return "a record's original location has no name"
+    if e.get("kind") not in KINDS:
+        return "a record has an unknown kind"
+    ident = e.get("ident")
+    if ident is not None and not (isinstance(ident, list) and len(ident) >= 2 and
+                                  all(isinstance(x, int) and not isinstance(x, bool) for x in ident)):
+        return "a record's identity is malformed"
+    if e.get("state") not in (None, "purging"):
+        return "a record has an unknown state"
+    return None
+
+
+def _parse(path: Path, raw: bytes) -> list[dict]:
+    """Bytes of a manifest -> its records, or QuarantineDamaged. The one check used both to read a
+    manifest and before an existing one is copied over the backup."""
     try:
         data = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, ValueError) as e:
         raise QuarantineDamaged(path, f"not valid ({e.__class__.__name__})")
-    if not isinstance(data, list) or not all(isinstance(x, dict) for x in data):
+    if not isinstance(data, list):
         raise QuarantineDamaged(path, "not a list of records")
+    seen = set()
+    for e in data:
+        problem = _record_problem(e)
+        if problem:
+            raise QuarantineDamaged(path, problem)
+        if e["id"] in seen:
+            raise QuarantineDamaged(path, "two records have the same id")
+        seen.add(e["id"])
     return data
 
 
@@ -178,6 +219,7 @@ def _save(root: Path, entries: list[dict]) -> None:
     except FileNotFoundError:
         prev = None
     if prev is not None:
+        _parse(path, prev)              # never copy a manifest that doesn't validate over the backup
         _write_durable(path.with_name(MANIFEST + ".bak"), prev)
     _write_durable(path, json.dumps(entries, indent=1).encode("utf-8"))
 
@@ -306,6 +348,8 @@ def _show_target(root: Path, e: dict, any_area: bool = False) -> str | None:
             continue
         if candidate.parent == slot and (not slot.is_dir() or safety.is_reparse(str(slot))):
             continue
+        if not _plain_path(str(candidate)):
+            continue                     # a junction or link somewhere on the way, even above the root
         return str(candidate)
     return None
 
@@ -373,6 +417,13 @@ def _checked_stored(root: Path, e: dict) -> Path:
     return stored
 
 
+def _plain_path(path: str) -> bool:
+    """The path resolves to itself: no junction or link anywhere on it (above the quarantine root
+    included). The rule intake, put back and Show in folder all apply."""
+    return bool(path) and os.path.normcase(safety.norm(path)) == \
+        os.path.normcase(os.path.abspath(safety.long_path(path))).rstrip("\\/")
+
+
 def _check_destination(root: Path, original: str) -> None:
     """A restore may only go where this root could have taken things from, through plain folders."""
     if not os.path.isabs(original) or (os.name == "nt" and not re.match(r"^[A-Za-z]:[\\/]", original)):
@@ -385,8 +436,7 @@ def _check_destination(root: Path, original: str) -> None:
     while parent and not os.path.exists(parent):
         parent = os.path.dirname(parent)
     # The deepest existing folder on the way must resolve to itself: no junction or link redirects it.
-    if not parent or os.path.normcase(safety.norm(parent)) != os.path.normcase(os.path.abspath(safety.long_path(parent))).rstrip("\\/") \
-            or safety.is_reparse(parent):
+    if not parent or not _plain_path(parent) or safety.is_reparse(parent):
         raise PermissionError("a folder on the way back is a link, so nothing was put back")
 
 

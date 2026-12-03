@@ -651,6 +651,94 @@ class QuarantineRound7Test(QuarantineTestBase):
                          os.path.normcase(os.environ.get("SystemRoot", os.path.dirname(exe))))
 
 
+class QuarantineRound8Test(QuarantineTestBase):
+    """Codex's review of 8011190, blockers 2 and 3."""
+    def records(self):
+        return json.loads(self.manifest().read_text())
+
+    def test_parseable_but_invalid_manifest_is_a_recovery_state(self):
+        """Reproduction: a JSON list with one empty record listed as empty, and the next move copied
+        it over the backup."""
+        e = self.make_folder()
+        self.lnk.parent.mkdir(parents=True, exist_ok=True)
+        self.lnk.write_bytes(b"L")
+        quarantine.move_in(str(self.lnk), "Vendor", "shortcut")           # now there is a backup
+        bak = quarantine.user_root() / (quarantine.MANIFEST + ".bak")
+        bak_before = bak.read_bytes()
+        self.manifest().write_text("[{}]")
+        listing = quarantine.list_items()
+        self.assertEqual((listing["items"], len(listing["damaged"])), ([], 1))
+        other = self.home / "AppData" / "Roaming" / "Other"
+        other.mkdir(parents=True)
+        with self.assertRaises(quarantine.QuarantineDamaged):
+            quarantine.move_in(str(other), "Other", "folder")
+        self.assertEqual(bak.read_bytes(), bak_before)
+        self.assertEqual(self.manifest().read_text(), "[{}]")
+        self.assertTrue(other.exists() and Path(e["stored"]).exists())
+
+    def test_each_malformed_record_is_refused(self):
+        e = self.make_folder()
+        good = self.records()[0]
+        bad = [dict(good, id="../../x"), {k: v for k, v in good.items() if k != "original"},
+               dict(good, stored=""), dict(good, kind="registry"), dict(good, ident=[1]),
+               dict(good, ident=["a", "b"]), dict(good, state="deleted"),
+               dict(good, original=os.path.splitdrive(os.path.abspath("x"))[0] + os.sep)]   # a drive root: no name
+        for rec in bad:
+            self.manifest().write_text(json.dumps([rec]))
+            self.assertEqual(len(quarantine.list_items()["damaged"]), 1, rec)
+        self.manifest().write_text(json.dumps([good, good]))                # duplicate id
+        self.assertEqual(len(quarantine.list_items()["damaged"]), 1)
+        self.manifest().write_text(json.dumps([good]))                      # control
+        self.assertEqual([x["id"] for x in quarantine.list_items()["items"]], [e["id"]])
+
+    def test_legacy_records_without_identity_are_still_accepted(self):
+        """Control: earlier builds wrote records without an identity; they show as unverifiable."""
+        e = self.make_folder()
+        legacy = {k: v for k, v in self.records()[0].items() if k != "ident"}
+        self.manifest().write_text(json.dumps([legacy]))
+        item = quarantine.list_items()["items"][0]
+        self.assertEqual((item["state"], item["restorable"], item["deletable"]), ("unverifiable", False, False))
+        self.assertEqual(quarantine.list_items()["damaged"], [])
+        with self.assertRaises(PermissionError):
+            quarantine.restore(e["id"])
+
+    def test_invalid_primary_is_never_copied_over_the_backup(self):
+        self.make_folder()
+        root = quarantine.user_root()
+        quarantine._save(root, self.records())                             # creates a valid backup
+        bak = root / (quarantine.MANIFEST + ".bak")
+        bak_before = bak.read_bytes()
+        self.manifest().write_text('[{"id": "0123456789ab"}]')
+        with self.assertRaises(quarantine.QuarantineDamaged):
+            quarantine._save(root, [])
+        self.assertEqual(bak.read_bytes(), bak_before)
+        self.assertEqual(self.manifest().read_text(), '[{"id": "0123456789ab"}]')
+
+    def test_show_refuses_a_link_above_the_quarantine_root(self):
+        """Reproduction: the quarantine resolved through a junction above its root; location()
+        returned the redirected path."""
+        e = self.make_folder()
+        self.assertTrue(quarantine.location(e["id"]))                      # control: plain path
+        linked = self.home / "LinkedLocal"
+        try:
+            os.symlink(self.appdir, linked, target_is_directory=True)
+        except (OSError, NotImplementedError) as err:
+            self.skipTest(f"can't create a link here: {err}")
+        with mock.patch.object(common, "APP_DIR", linked):
+            self.assertFalse(self.listed(e["id"])["showable"])
+            with self.assertRaises(FileNotFoundError):
+                quarantine.location(e["id"])
+
+    def test_show_uses_the_same_plain_path_rule_as_intake_and_put_back(self):
+        calls = []
+        real = quarantine._plain_path
+        with mock.patch.object(quarantine, "_plain_path", lambda p: (calls.append(p), real(p))[1]):
+            e = self.make_folder()                                          # intake
+            quarantine.location(e["id"])                                    # show
+            quarantine.restore(e["id"])                                     # put back
+        self.assertGreaterEqual(len(calls), 3)
+
+
 class QuarantineInterruptionTest(QuarantineTestBase):
     """A crash at every mutating step of move-in, put back and delete. On Windows the counted
     steps are the native handle rename and handle delete themselves; elsewhere their stand-ins.

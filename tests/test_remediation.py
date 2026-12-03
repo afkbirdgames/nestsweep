@@ -860,7 +860,8 @@ class QuarantineTrustTest(unittest.TestCase):
         with self.assertRaises(FileNotFoundError):
             quarantine.restore("../../x")
         mroot = Path(tempfile.mkdtemp())
-        (mroot / quarantine.MANIFEST).write_text(json.dumps([{"id": "0123456789ab", "original": "x", "stored": "y"}]))
+        (mroot / quarantine.MANIFEST).write_text(json.dumps([{"id": "0123456789ab", "original": "x", "stored": "y",
+                                                              "kind": "folder"}]))
         with mock.patch.object(quarantine, "machine_root", return_value=mroot), \
                 mock.patch.object(common, "is_admin", return_value=True), \
                 mock.patch.object(safety, "quarantine_area_trusted", return_value=False), \
@@ -1272,7 +1273,10 @@ class QuarantineRound3Test(unittest.TestCase):
         root = quarantine.user_root()
         root.mkdir(parents=True)
         (root / "0123456789ab").mkdir()
-        (root / quarantine.MANIFEST).write_text(json.dumps([{"id": "0123456789ab", "stored": str(root / "0123456789ab" / "X")}]))
+        still_there = self.home / "AppData" / "Roaming" / "X"       # the move never happened
+        still_there.mkdir(parents=True)
+        (root / quarantine.MANIFEST).write_text(json.dumps([{"id": "0123456789ab", "original": str(still_there),
+                                                             "kind": "folder", "stored": str(root / "0123456789ab" / "X")}]))
         quarantine.move_in(str(self.item), "Tool", "folder")
         ids = [x["id"] for x in json.loads((root / quarantine.MANIFEST).read_text())]
         self.assertNotIn("0123456789ab", ids)
@@ -1311,9 +1315,19 @@ class QuarantineRound3Test(unittest.TestCase):
         victim = Path(tempfile.mkdtemp()) / "Empty"
         victim.mkdir()
         (root / "0123456789ab").mkdir()
+        # Malformed records (no original, no kind, an id that isn't one): the manifest is damaged,
+        # nothing is moved and nothing is removed (round 8).
         (root / quarantine.MANIFEST).write_text(json.dumps([
-            {"id": "0123456789ab", "stored": str(victim / "gone")},             # parent outside quarantine
+            {"id": "0123456789ab", "stored": str(victim / "gone")},
             {"id": "../../escape", "stored": str(victim / "gone2")}]))
+        with self.assertRaises(quarantine.QuarantineDamaged):
+            quarantine.move_in(str(self.item), "Tool", "folder")
+        self.assertTrue(victim.exists() and self.item.exists() and (root / "0123456789ab").exists())
+        # A well-formed record whose stored path points outside: pruned, and only its own slot goes.
+        still_there = self.home / "AppData" / "Roaming" / "Y"
+        still_there.mkdir(parents=True)
+        (root / quarantine.MANIFEST).write_text(json.dumps([
+            {"id": "0123456789ab", "original": str(still_there), "kind": "folder", "stored": str(victim / "gone")}]))
         quarantine.move_in(str(self.item), "Tool", "folder")
         self.assertTrue(victim.exists())
         self.assertFalse((root / "0123456789ab").exists())
@@ -1463,7 +1477,8 @@ class UpdateOwnershipRound4Test(unittest.TestCase):
         self.cur.write_bytes(b"new")
         updater.old_path(self.cur).write_bytes(b"old")
         self.first = {"txn": "first", "from": "1.0.4", "to": updater.__version__, "exe": str(self.cur),
-                      "old": str(updater.old_path(self.cur)), "time": 0.0, "phase": "launched"}
+                      "old": str(updater.old_path(self.cur)), "time": 0.0, "phase": "launched",
+                      "from_sha256": hashlib.sha256(b"old").hexdigest()}
 
     def test_commit_and_rollback_check_ownership_before_any_file(self):
         st = updater.State({"update_pending": dict(self.first, txn="second")})

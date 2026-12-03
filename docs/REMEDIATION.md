@@ -753,3 +753,46 @@ exact candidate. No code-level blocker is known. That is a claim for verificatio
   - a bare `explorer.exe`.
 - **Not established here:** the Windows-only tests (real volume type, the real Explorer path),
   native link refusal, and everything in the packaged VM checklist.
+
+## Round 8: three narrow gaps (response to the review of `8011190`)
+
+Codex's Windows run of `8011190` (x64 build 26300, standard user, `GITHUB_ACTIONS=1`): of 274
+tests, 269 ran, 261 passed, 8 skipped (link privilege) and 0 failed. All of round 7's
+reproductions now pass. The three remaining findings were confirmed against the code and fixed
+within the existing design, reusing the existing validators. Nothing was added or brought back.
+
+| # | Finding | Status | Change |
+|---|---|---|---|
+| 1 | Rollback moved an unverified `.old` over `Nestsweep.exe` before checking its hash; healthy completion removed a mismatched `.old` | **Fixed** | `_old_is_previous` (the SHA-256 check that self-restore already used, now one function) runs before rollback stops a process or renames anything. With `.old` gone, rollback needs `_previous_in_place` first. Otherwise it touches nothing and keeps the record; the watcher reports `pending`. `_finish` removes `.old` only if it is verifiably the previous exe; an unidentified `.old` stays, and the next update asks for it to be moved |
+| 2 | A parseable but structurally invalid manifest looked empty and could replace the backup | **Fixed** | `_parse` validates every record: a valid id, `original` and `stored` locations, a known kind, a well-formed identity if one is present, no unknown state, and no duplicate ids. Any failure is a recovery state. `_save` runs the same `_parse` on the existing manifest before copying it over `.bak`, so an invalid file never replaces the backup. Legacy records without an identity are still accepted and shown as unverifiable |
+| 3 | Show in folder's plain-folder check stopped at the quarantine root | **Fixed** | The plain-path rule from `_check_destination` is now `_plain_path`, applied by intake, put back **and** `_show_target`, to the whole resolved path including everything above the root. The machine-area refusal and the absolute Explorer path are unchanged |
+
+**Checklist.** A1 now has two runs. In the standard-user run, the link and junction tests (listed
+by name) may skip, and only for link privilege. In the elevated or Developer Mode run, all of them
+must pass. Every other named test may skip in neither run. H7 no longer expects a restored listing
+when both manifest copies are gone; instead it requires visible refusal, intact items and the
+documented manual route. The locked case requires the listing to come back after the handle is
+released. A valid-JSON/invalid-record case is added.
+
+**Test evidence.**
+- **Linux:** 284 tests run, 15 skipped. The failing set is identical to the earlier baseline:
+  11 tests that need real Windows.
+- **New tests:**
+  - `Round8OldVerificationTest`: 4 cases. Two reproduce Codex's fixtures with their negative
+    controls; one covers the watcher stopping nothing; one covers a record with no previous hash.
+  - `QuarantineRound8Test`: 6 cases. They cover the `[{}]` reproduction and each malformed field,
+    with a well-formed control. Legacy records without an identity are a control too. An invalid
+    primary is never copied over the backup. A link above the root is refused, with a plain-path
+    control (link creation may skip on Windows without privilege). The plain-path rule is shown to
+    be shared by intake, show and put back.
+- **Negative controls:** each of the six round-8 defects was reintroduced on a scratch copy, and
+  the suite caught every one:
+  - rollback acting before verifying `.old`;
+  - finishing removing an unidentified `.old`;
+  - records not validated;
+  - an invalid primary copied over the backup;
+  - a malformed identity accepted;
+  - Show without the full-chain check.
+
+**Release path from here:** packaged VM acceptance with both Windows logs (A1), then the production
+key in a new exact candidate. Neither is part of this commit.

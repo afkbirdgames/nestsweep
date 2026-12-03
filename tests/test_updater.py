@@ -472,6 +472,66 @@ class PositiveProofTest(unittest.TestCase):
         self.assertIn(str(self.tmp), str(e.exception))
 
 
+class Round8OldVerificationTest(unittest.TestCase):
+    """Codex's review of 8011190, blocker 1: exe.old is verified before rollback acts, and an
+    unidentified exe.old survives healthy completion."""
+    setUp = HealthAndRollbackTest.setUp
+
+    def test_unidentified_old_is_never_moved_over_the_main_exe(self):
+        """Reproduction: different bytes in exe.old; rollback moved them over Nestsweep.exe, consumed
+        exe.old, then returned False."""
+        self.old.write_bytes(b"not the previous exe")
+        st = updater.State({"update_pending": dict(self.pending)})
+        proc = mock.Mock(pid=40)
+        proc.poll.return_value = None
+        with mock.patch.object(common, "instance_lock_handle", return_value=1), \
+                mock.patch.object(common, "run") as run, mock.patch.object(updater, "relaunch") as relaunch:
+            self.assertFalse(updater.rollback(dict(self.pending), proc, st))
+        run.assert_not_called()                                         # nothing stopped
+        relaunch.assert_not_called()
+        self.assertEqual((self.cur.read_bytes(), self.old.read_bytes()), (b"new", b"not the previous exe"))
+        self.assertFalse(updater.failed_path(self.cur).exists())
+        self.assertIsNotNone(st.get("update_pending"))
+        self.old.write_bytes(b"old")                                    # control: the verified previous exe
+        with mock.patch.object(common, "instance_lock_handle", return_value=1), \
+                mock.patch.object(common, "run") as run, mock.patch.object(updater, "relaunch"):
+            self.assertTrue(updater.rollback(dict(self.pending), proc, st))
+        run.assert_called_once()
+        self.assertEqual(self.cur.read_bytes(), b"old")
+        self.assertIsNone(st.get("update_pending"))
+
+    def test_watcher_with_unidentified_old_stops_nothing(self):
+        self.old.write_bytes(b"not the previous exe")
+        st = updater.State({"update_pending": dict(self.pending)})
+        proc = mock.Mock(pid=40)
+        proc.poll.return_value = None
+        with mock.patch.object(common, "run") as run:
+            self.assertEqual(updater.watch_new_version(proc, st, timeout=0, sleep=lambda s: None,
+                                                       pending=dict(self.pending)), "pending")
+        run.assert_not_called()
+        self.assertEqual(self.cur.read_bytes(), b"new")
+
+    def test_rollback_without_previous_hash_touches_nothing(self):
+        rec = {k: v for k, v in self.pending.items() if k != "from_sha256"}
+        st = updater.State({"update_pending": rec})
+        with mock.patch.object(common, "instance_lock_handle", return_value=1):
+            self.assertFalse(updater.rollback(dict(rec), None, st, launch=False))
+        self.assertEqual((self.cur.read_bytes(), self.old.read_bytes()), (b"new", b"old"))
+
+    def test_healthy_completion_keeps_an_unidentified_old(self):
+        """Reproduction: healthy _finish removed a mismatched exe.old."""
+        self.old.write_bytes(b"someone else's file")
+        st = updater.State({"update_pending": dict(self.pending)})
+        with mock.patch.object(common, "process_state", return_value="gone"):
+            self.assertIsNone(updater.recover(st, healthy=True, exe=str(self.cur)))
+        self.assertEqual(self.old.read_bytes(), b"someone else's file")   # kept; a later update asks to move it
+        self.old.write_bytes(b"old")                                       # control: the verified previous exe
+        st = updater.State({"update_pending": dict(self.pending)})
+        with mock.patch.object(common, "process_state", return_value="gone"):
+            self.assertIsNone(updater.recover(st, healthy=True, exe=str(self.cur)))
+        self.assertFalse(self.old.exists())
+
+
 class ProcessStateTest(unittest.TestCase):
     """Round 5: "unknown" is never treated as "gone"."""
     def test_unreadable_means_unknown_and_counts_as_alive(self):
