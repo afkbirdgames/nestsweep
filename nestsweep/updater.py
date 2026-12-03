@@ -308,8 +308,10 @@ def failed_path(exe: Path) -> Path:
 #   rename, the record is deleted and "update_failed" set.
 #
 # Invariants (round 6), enforced below and tested in tests/test_interruption.py:
-#   1. The record is never deleted until the previous version is back at the main path, or a new
-#      build running from the main path has passed its self-check.
+#   1. The record is never deleted until the previous version is verifiably back at the main path
+#      (the file there hashes to the previous exe's SHA-256, recorded at install time:
+#      _previous_in_place), or a new build running from the main path has passed its self-check.
+#      Which version is *running* is never taken as proof of what is on disk.
 #   2. exe.old is never removed before the build at the main path has passed its self-check
 #      (Api.app_ready). Nothing before that point (install preflight included) removes it.
 #   3. A rollback moves no file without holding the single-instance lock; if it can't get the
@@ -318,8 +320,8 @@ def failed_path(exe: Path) -> Path:
 #      ago the update started.
 #
 # recover() looks only at the record, the version that is running and the path it runs from:
-#   * previous version at the main path: the update never took effect or was undone. Clear the
-#     record (invariant 1, first case).
+#   * previous version running from the main path AND the file there is the previous exe
+#     (_previous_in_place): the update never took effect or was undone. Clear the record.
 #   * new version at the main path, self-checked (healthy=True), watcher verifiably gone: remove
 #     exe.old, then the record. If exe.old can't be removed the record stays for the next start.
 #   * exe.old running and exe missing (crash between the renames): rename itself back, then clear.
@@ -371,6 +373,33 @@ def _watcher_gone(r: dict) -> bool:
     return common.process_state(w.get("pid"), w.get("created")) == "gone"
 
 
+def _previous_in_place(r: dict) -> bool:
+    """Positive proof that the previous version is back: the file at the main path hashes to the
+    SHA-256 recorded for it before the swap. The only test any code uses before clearing the
+    record on that ground (invariant 1)."""
+    cur = Path(str(r.get("exe") or ""))
+    want = r.get("from_sha256")
+    return bool(want) and cur.is_file() and not cur.is_symlink() and _sha256_file(cur) == want
+
+
+def _retire_failed(state: State, exe: str) -> None:
+    """Remove Nestsweep.exe.failed only if a rollback recorded it (its path and hash) before moving
+    the failed build there. Any other .failed is left alone: it may be someone's only copy."""
+    info = state.get("update_failed_file")
+    failed = failed_path(Path(exe))
+    if not isinstance(info, dict) or not _same_path(str(info.get("path") or ""), str(failed)):
+        return
+    try:
+        if not failed.exists():
+            state.set("update_failed_file", None)
+        elif failed.is_file() and not failed.is_symlink() and info.get("sha256") and \
+                _sha256_file(failed) == info["sha256"]:
+            failed.unlink()
+            state.set("update_failed_file", None)
+    except OSError:
+        pass
+
+
 def _remove_stray_downloads(folder: Path, keep: str = "") -> None:
     """Our own temporary download names, left by a crash before the record was written. Never the
     working exe (that is Nestsweep.exe or Nestsweep.exe.old)."""
@@ -412,8 +441,9 @@ def install(info: dict, progress=None, state: State | None = None) -> str:
         if not _same_path(str(left.get("exe") or sys.executable), sys.executable):
             raise RuntimeError(f"An update of the Nestsweep at {left.get('exe')} hasn't finished. Start that copy once, "
                                "then try again.")
-        raise RuntimeError("The previous update is still being finished. Restart Nestsweep, then try again. If "
-                           "this keeps happening, see \"If Nestsweep won't start or update\" on its GitHub page.")
+        raise RuntimeError(f"The previous update of the Nestsweep in {Path(sys.executable).parent} is still being "
+                           "finished. Restart Nestsweep, then try again. If this keeps happening, see \"If Nestsweep "
+                           "won't start or update\" on its GitHub page.")
     me = os.getpid()
     me_created = common.process_created(me)
     if me_created is None:
@@ -427,8 +457,12 @@ def install(info: dict, progress=None, state: State | None = None) -> str:
     old = old_path(current)
     if old.exists() or failed_path(current).exists():
         name = old.name if old.exists() else failed_path(current).name
-        raise RuntimeError(f"{name} is next to Nestsweep. It may be a previous working copy, so Nestsweep won't "
-                           "replace it. Move it to another folder to keep it, then try again.")
+        raise RuntimeError(f"{name} is next to Nestsweep in {current.parent}. It may be a previous working copy, so "
+                           "Nestsweep won't replace it. Move it to another folder to keep it, then try again.")
+    from_sha = _sha256_file(current)
+    if not from_sha:
+        raise RuntimeError("Nestsweep couldn't read its own file, so it couldn't check later that it was put back. "
+                           "Download the new version from its GitHub page instead.")
     _remove_stray_downloads(current.parent)
     if progress:
         progress(f"Downloading Nestsweep {info['latest']}")
@@ -453,15 +487,15 @@ def install(info: dict, progress=None, state: State | None = None) -> str:
         txn = uuid.uuid4().hex
         state.set("update_pending", {"txn": txn, "from": __version__, "to": info["latest"], "exe": str(current),
                                      "old": str(old), "tmp": str(tmp_path), "phase": "staged", "time": time.time(),
-                                     "sha256": info["sha256"],
+                                     "sha256": info["sha256"], "from_sha256": from_sha,
                                      # the process that will watch this update (this one), exactly
                                      "watcher": {"pid": me, "created": me_created}})
         try:
             swap(current, tmp_path)
         except Exception:
-            # Clear the record only if the working copy is back at the main path (invariant 1).
-            # If both the second rename and its undo failed, the record stays for recovery.
-            if current.exists() and not old.exists():
+            # Clear the record only if the previous exe is verifiably back (invariant 1). If both
+            # the second rename and its undo failed, the record stays for recovery.
+            if _previous_in_place(state.get("update_pending") or {}) and not old.exists():
                 state.set("update_pending", None)
             raise
         _set_phase(state, txn, "swapped")
@@ -536,20 +570,18 @@ def recover(state: State | None = None, healthy: bool = False, exe: str | None =
         return raw if isinstance(raw, dict) else {"exe": exe}
     if not r:
         if healthy:
-            failed = failed_path(Path(exe))        # a rolled-back build, moved aside: never the working copy
-            try:
-                if failed.is_file() and not failed.is_symlink():
-                    failed.unlink()
-            except OSError:
-                pass
+            _retire_failed(state, exe)
         return None
     cur, old = Path(r["exe"]), Path(r["old"])
     if not _same_path(exe, str(cur)):
         if _same_path(exe, str(old)) and version == r.get("from") and not cur.exists():
             # A crash between the two renames left only exe.old: it puts itself back, then clears.
-            if common.instance_lock_handle() is None:
+            if common.instance_lock_handle() is None or not r.get("from_sha256") or \
+                    _sha256_file(old) != r["from_sha256"]:
                 return r
             os.replace(old, cur)
+            if not _previous_in_place(r):
+                return r
             _remove_download(r)
             state.set("update_pending", None)
             return None
@@ -558,7 +590,10 @@ def recover(state: State | None = None, healthy: bool = False, exe: str | None =
             return None
         return r                                       # another install's update: started there, finished there
     if version == r.get("from"):
-        # The previous version is running from the main path: never swapped, or already restored.
+        # The previous version is running; the record goes only if the file at the main path is
+        # verifiably the previous exe (the running process may be an image that was renamed away).
+        if not _previous_in_place(r):
+            return r
         _remove_download(r)
         state.set("update_pending", None)
         return None
@@ -578,12 +613,11 @@ def _finish(r: dict, state: State) -> dict | None:
     cur = Path(r["exe"])
     if not _same_path(r["old"], str(old_path(cur))):
         return r                                       # not a record this code wrote: leave it
-    for leftover in (old_path(cur), failed_path(cur)):
-        try:
-            if leftover.exists():
-                leftover.unlink()
-        except OSError:
-            return r
+    try:
+        if old_path(cur).exists():
+            old_path(cur).unlink()
+    except OSError:
+        return r
     _remove_download(r)
     state.set("update_pending", None)
     return None
@@ -739,11 +773,13 @@ def rollback(pending: dict, proc=None, state: State | None = None, launch=True) 
         except OSError:
             failed = failed_path(cur)            # the new copy is still running: move it aside first
             if failed.exists():
-                return False                     # never overwrite an earlier failed build; next start
+                return False                     # never overwrite an existing .failed; next start
+            # Provenance first, so a later healthy start can tell this .failed is ours to remove.
+            state.set("update_failed_file", {"path": str(failed), "sha256": pending.get("sha256")})
             os.replace(cur, failed)
             os.replace(old, cur)
-    elif not cur.exists() or (pending.get("sha256") and _sha256_file(cur) in (pending["sha256"], None)):
-        return False                             # the previous version isn't at the main path: keep the record
+    if not _previous_in_place(pending):
+        return False                             # the previous exe isn't verifiably back: keep the record
     _remove_download(pending)
     state.set("update_failed", {"version": pending.get("to"), "time": time.time()})
     state.set("update_pending", None)

@@ -350,15 +350,21 @@ def same_identity(expected, got, is_dir: bool) -> bool:
     return expected == got
 
 
-def stable_file_ids(path: str) -> bool:
-    """Does the file system holding `path` keep a file's ID when it is renamed (NTFS, ReFS)?
-    FAT and exFAT IDs change on rename, so a moved item couldn't be recognised afterwards."""
-    if os.name != "nt":
-        return True
+def fs_name(path: str) -> str:
+    """The file system name of the volume holding `path` ("NTFS", "ReFS", "FAT32", ...), or ""."""
     root = os.path.splitdrive(os.path.abspath(path))[0] + "\\"
     name = ctypes.create_unicode_buffer(64)
     ok = ctypes.windll.kernel32.GetVolumeInformationW(ctypes.c_wchar_p(root), None, 0, None, None, None, name, 64)
-    return bool(ok) and name.value.upper() in ("NTFS", "REFS")
+    return name.value if ok else ""
+
+
+def ntfs_volume(path: str) -> bool:
+    """Quarantine identifies items by NTFS's 64-bit file index, which is kept across renames. FAT
+    and exFAT change it on rename, and on ReFS the 64-bit index may not be unique, so only NTFS
+    qualifies (for 1.0.5)."""
+    if os.name != "nt":
+        return True                      # development and tests off Windows
+    return fs_name(path).upper() == "NTFS"
 
 
 def move_by_handle(path: str, dest: str, expect=None, is_dir: bool = False) -> tuple:

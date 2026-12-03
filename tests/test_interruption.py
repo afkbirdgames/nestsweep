@@ -270,7 +270,7 @@ class UpdateInterruptionTest(unittest.TestCase):
         """For someone who starts Nestsweep.exe.old some other way (e.g. from a command line)."""
         self.old.write_bytes(OLD)
         store = {"update_pending": {"txn": "t", "from": FROM, "to": TO, "exe": str(self.cur), "old": str(self.old),
-                                    "phase": "staged", "time": 0.0}}
+                                    "phase": "staged", "time": 0.0, "from_sha256": hashlib.sha256(OLD).hexdigest()}}
         st = updater.State(store)
         with mock.patch.object(common, "instance_lock_handle", return_value=None):
             self.assertIsNotNone(updater.recover(st, healthy=True, exe=str(self.old), version=FROM))  # no lock: wait
@@ -384,7 +384,7 @@ class QuarantineShortcutTest(QuarantineTestBase):
         """Invariant 5: never quarantine what can't be recognised afterwards."""
         self.lnk.parent.mkdir(parents=True, exist_ok=True)
         self.lnk.write_bytes(b"L")
-        with mock.patch.object(safety, "stable_file_ids", return_value=False), self.assertRaises(OSError):
+        with mock.patch.object(safety, "ntfs_volume", return_value=False), self.assertRaises(OSError):
             quarantine.move_in(str(self.lnk), "Vendor", "shortcut")
         self.assertTrue(self.lnk.exists())
         self.assertEqual(quarantine.list_items()["items"], [])
@@ -488,6 +488,167 @@ class QuarantineManifestTest(QuarantineTestBase):
         with mock.patch.object(quarantine, "_load", side_effect=lambda root: (_ for _ in ()).throw(
                 PermissionError("admin only")) if root == quarantine.machine_root() else []):
             self.assertEqual(quarantine.list_items(), {"items": [], "damaged": []})
+
+
+class QuarantineRound7Test(QuarantineTestBase):
+    """Codex's review of 98f859b, blockers 2-4, each reproduced, with a negative control."""
+    def two_items(self):
+        first = self.make_folder()
+        self.lnk.parent.mkdir(parents=True, exist_ok=True)
+        self.lnk.write_bytes(b"L")
+        second = quarantine.move_in(str(self.lnk), "Vendor", "shortcut")
+        return first, second
+
+    # ---- blocker 2: missing manifest with a backup or payload is a recovery state
+    def test_missing_manifest_with_backup_is_not_an_empty_quarantine(self):
+        """Reproduction: RECOVERY.md's first rename left .bak beside a missing manifest; two later
+        moves replaced the backup with records from an empty history."""
+        first, second = self.two_items()
+        root = quarantine.user_root()
+        bak = root / (quarantine.MANIFEST + ".bak")
+        bak_before = bak.read_bytes()
+        os.rename(self.manifest(), root / "manifest.json.damaged")
+        listing = quarantine.list_items()
+        self.assertEqual(listing["items"], [])
+        self.assertEqual(len(listing["damaged"]), 1)
+        self.assertIn(".bak", listing["damaged"][0])                    # mentions the backup: it exists
+        other = self.home / "AppData" / "Roaming" / "Other"
+        other.mkdir(parents=True)
+        with self.assertRaises(quarantine.QuarantineDamaged):
+            quarantine.move_in(str(other), "Other", "folder")
+        self.assertTrue(other.exists())
+        self.assertEqual(bak.read_bytes(), bak_before)                  # the backup was not replaced
+        self.assertFalse(self.manifest().exists())
+
+    def test_missing_manifest_with_payload_only(self):
+        first, _ = self.two_items()
+        root = quarantine.user_root()
+        self.manifest().unlink()
+        (root / (quarantine.MANIFEST + ".bak")).unlink()
+        listing = quarantine.list_items()
+        self.assertEqual(len(listing["damaged"]), 1)
+        self.assertNotIn(".bak", listing["damaged"][0])                 # no backup: none mentioned
+        self.assertTrue(Path(first["stored"]).exists())
+
+    def test_empty_area_is_still_empty(self):
+        """Negative control: no manifest, no backup, no items: a normal empty quarantine."""
+        self.assertEqual(quarantine.list_items(), {"items": [], "damaged": []})
+        e = self.make_folder()
+        self.assertEqual([i["id"] for i in quarantine.list_items()["items"]], [e["id"]])
+
+    def test_unreadable_own_manifest_is_reported(self):
+        """Reproduction: a sharing denial on the user's own manifest gave an empty list, no warning."""
+        e = self.make_folder()
+        real = quarantine._load
+
+        def denied(root):
+            if root == quarantine.user_root():
+                raise PermissionError(32, "being used by another process")
+            return real(root)
+        with mock.patch.object(quarantine, "_load", denied):
+            listing = quarantine.list_items()
+            self.assertEqual(len(listing["damaged"]), 1)
+            with self.assertRaises(quarantine.QuarantineDamaged):
+                quarantine.restore(e["id"])
+
+    def test_machine_area_denied_without_admin_is_skipped_but_reported_with_admin(self):
+        def denied(root):
+            if root == quarantine.machine_root():
+                raise PermissionError(5, "Access is denied")
+            return []
+        with mock.patch.object(quarantine, "_load", denied):
+            with mock.patch.object(common, "is_admin", return_value=False):
+                self.assertEqual(quarantine.list_items()["damaged"], [])
+            with mock.patch.object(common, "is_admin", return_value=True):
+                self.assertEqual(len(quarantine.list_items()["damaged"]), 1)
+
+    # ---- blocker 3: what restore would refuse is refused before it is moved in
+    def test_original_reached_through_a_link_is_refused_before_the_move(self):
+        real_parent = self.home / "AppData" / "Roaming" / "RealVendor"
+        real_parent.mkdir(parents=True)
+        (real_parent / "Tool").mkdir()
+        linked = self.home / "AppData" / "Roaming" / "LinkedVendor"
+        try:
+            os.symlink(real_parent, linked, target_is_directory=True)
+        except (OSError, NotImplementedError) as e:
+            self.skipTest(f"can't create a link here: {e}")
+        with self.assertRaises(PermissionError):
+            quarantine.move_in(str(linked / "Tool"), "Vendor", "folder")
+        self.assertTrue((real_parent / "Tool").exists())
+        self.assertEqual(quarantine.list_items()["items"], [])
+        # Negative control: the same folder through its real path is accepted, and restores.
+        e = quarantine.move_in(str(real_parent / "Tool"), "Vendor", "folder")
+        quarantine.restore(e["id"])
+        self.assertTrue((real_parent / "Tool").exists())
+
+    def test_only_ntfs_qualifies(self):
+        with mock.patch.object(safety.os, "name", "nt"):
+            for fs, ok in (("NTFS", True), ("ntfs", True), ("ReFS", False), ("FAT32", False), ("exFAT", False),
+                           ("", False)):
+                with mock.patch.object(safety, "fs_name", return_value=fs):
+                    self.assertEqual(safety.ntfs_volume("C:\\x"), ok, fs)
+
+    @unittest.skipUnless(os.name == "nt", "Windows volume query")
+    def test_real_system_volume_is_ntfs(self):
+        self.assertEqual(safety.fs_name(os.environ.get("SystemRoot", "C:\\Windows")).upper(), "NTFS")
+        self.assertTrue(safety.ntfs_volume(str(quarantine.user_root().parent)))
+
+    # ---- blocker 4: Show in folder only for this record's own slot, personal area only
+    def test_show_never_follows_the_records_stored_text(self):
+        """Reproduction: restore rejected the record, but location() returned an unrelated folder."""
+        e = self.make_folder()
+        unrelated = self.home / "Documents"
+        unrelated.mkdir()
+        recs = json.loads(self.manifest().read_text())
+        recs[0]["stored"] = str(unrelated)
+        quarantine._save(quarantine.user_root(), recs)
+        with self.assertRaises(PermissionError):
+            quarantine.restore(e["id"])
+        target = quarantine.location(e["id"])
+        self.assertNotEqual(os.path.normcase(target), os.path.normcase(str(unrelated)))
+        self.assertTrue(target.startswith(str(quarantine.user_root() / e["id"])))
+        shutil.rmtree(quarantine.user_root() / e["id"])                  # slot gone: nothing to show
+        self.assertFalse(self.listed(e["id"])["showable"])
+        with self.assertRaises(FileNotFoundError):
+            quarantine.location(e["id"])
+
+    def test_no_explorer_access_to_the_machine_area(self):
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, True)
+        rec = {"id": "0123456789ab", "original": "C:\\Program Files\\Vendor", "kind": "folder", "ident": [1, 2],
+               "stored": ""}
+        slot_item = quarantine._slot_path(root, rec)
+        slot_item.mkdir(parents=True)
+        rec["stored"] = str(slot_item)
+        with mock.patch.object(quarantine, "machine_root", return_value=root):
+            self.assertIsNone(quarantine._show_target(root, rec))
+            self.assertFalse(quarantine._actions(root, rec, "intact")["showable"])
+            with mock.patch.object(quarantine, "_find", return_value=(root, [rec], rec)), \
+                    self.assertRaises(PermissionError):
+                quarantine.location(rec["id"])
+        # Negative control: the same record, with its slot in the personal area, can be shown.
+        mine = quarantine._slot_path(quarantine.user_root(), rec)
+        mine.mkdir(parents=True)
+        self.assertEqual(quarantine._show_target(quarantine.user_root(), dict(rec, stored=str(mine))), str(mine))
+
+    def test_explorer_is_started_by_absolute_path(self):
+        from nestsweep import api
+        e = self.make_folder()
+        a = api.Api()
+        with mock.patch.object(api, "_explorer", return_value="C:\\Windows\\explorer.exe"), \
+                mock.patch.object(api.subprocess, "Popen") as popen:
+            self.assertTrue(a.qu_show(e["id"])["ok"])
+        args = popen.call_args[0][0]
+        self.assertEqual(args[0], "C:\\Windows\\explorer.exe")
+        self.assertEqual(args[1:], ["/select,", e["stored"]])
+
+    @unittest.skipUnless(os.name == "nt", "Windows folders")
+    def test_real_explorer_path(self):
+        from nestsweep import api
+        exe = api._explorer()
+        self.assertTrue(os.path.isabs(exe) and exe.lower().endswith("\\explorer.exe") and os.path.isfile(exe))
+        self.assertEqual(os.path.normcase(os.path.dirname(exe)),
+                         os.path.normcase(os.environ.get("SystemRoot", os.path.dirname(exe))))
 
 
 class QuarantineInterruptionTest(QuarantineTestBase):

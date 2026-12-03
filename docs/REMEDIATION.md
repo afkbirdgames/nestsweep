@@ -672,3 +672,84 @@ registry removal.
   These still need Codex's run.
 - **Not established by these tests:** power-loss behaviour of NTFS, SQLite or the renames;
   packaged-exe restart; real lock contention. Those are checklist C, F and G.
+
+## Round 7: the four remaining blockers (response to the review of `98f859b`)
+
+Codex ran `98f859b` on Windows x64 (build 26300, `GITHUB_ACTIONS=1`). Of 255 tests, 250 ran: 243
+passed, 7 were skipped because the host couldn't create links, and 0 failed. A separate probe with
+a real Windows mutex confirmed that rollback refuses without the lock. Its four remaining blockers
+were each confirmed against the code. This round fixes only those blockers and the checklist and
+recovery corrections, and adds no features. Folder purge stays removed.
+
+The related operations now share their validators, so they can't disagree about what a safe target is:
+
+| Question | One function | Used by |
+|---|---|---|
+| Is the previous exe back at the main path? | `updater._previous_in_place`: the file there hashes to the previous exe's SHA-256, recorded before the swap | install (failed swap), `recover` (previous version running), self-restore from `.old`, `rollback` |
+| May this `.failed` be removed? | `updater._retire_failed`: only if a rollback recorded its path and hash before moving it | the self-checked start; `_finish` no longer removes `.failed` at all |
+| Can this area's records be trusted? | `quarantine._load_area` / `_load` | listing, move-in, put back, delete, forget, show |
+| Where must this record's item be? | `quarantine._slot_path`, built from root, id and original name, never the record's `stored` text | `_checked_stored` (state, put back, delete), `_show_target` |
+| Is this original location safe to put back into? | `quarantine._check_destination` | put back **and now move-in**, before anything moves |
+| What may Show in folder open? | `quarantine._show_target` | the `showable` flag **and** `location()` |
+
+| # | Blocker | Status | Change |
+|---|---|---|---|
+| 1 | Update recovery cleared a live transaction on indirect evidence; healthy start deleted an unexplained `.failed` | **Fixed** | Install records `from_sha256`, and refuses if its own file can't be read. Every "previous version is back" decision requires `_previous_in_place`; a running version is never proof of what is on disk. A record without the hash is kept. `.failed` is removed only with provenance recorded before the fallback rename; any other `.failed` is preserved, and **Update now** asks for it to be moved. Refusal messages name the folder |
+| 2 | A missing manifest with a backup or items looked like an empty quarantine; a sharing denial on the user's own manifest gave an empty list | **Fixed** | A missing manifest next to a `.bak` or a non-empty item folder is a recovery state (`QuarantineDamaged`): nothing is written, and the backup is untouched. Any read failure in the user's own area is reported; the machine area is skipped only when not elevated. The message mentions a backup only if one exists. Records are read before a new item folder is created |
+| 3 | Move-in accepted what put back would refuse; ReFS accepted | **Fixed** | Move-in runs `_check_destination` (the put-back policy) on the original before anything moves. Quarantine requires NTFS (`safety.ntfs_volume`, from `GetVolumeInformationW`). Existing two-part NTFS records keep working |
+| 4 | Show in folder could open an unrelated path, ran a bare `explorer.exe`, and invited ACL changes in the machine area | **Fixed / Restricted** | Personal area only; only the record's own slot item (or a staged folder) through plain folders; Explorer started by absolute path from `GetSystemWindowsDirectoryW`. The machine area has no Explorer access: only Put back. RECOVERY.md uses an administrator Command Prompt there, never Explorer |
+
+**Checklist corrections (all of Codex's list).**
+- The test feed is a public fork that builds with its own `build.yml`, so test builds carry real
+  attestations. A separate copy of `release_sign.py` names the fork, and the test key signs.
+- Immutability stays off in the fork, so each broken `1.0.6` can be deleted and re-served; a
+  snapshot resets only the client.
+- B4: a changed exe with a valid manifest is refused **at install**.
+- C3 needs a verified newer offer first.
+- G6 forces the fallback rename directly.
+- H4 and H7 check that the machine area's ACL is unchanged. H7 covers truncated, missing (with
+  backup), missing (items only) and locked manifests in both areas.
+- A1 requires a second run where link tests can't be skipped.
+
+**Recovery instructions.**
+- Find the folder from the refusal message.
+- Restore with the failed build renamed to `Nestsweep-broken.exe`, not `.failed`.
+- If a restart still leaves the watcher unreadable, the guide says it won't sort itself out and to
+  report it.
+- Quarantine records: **copy** the backup into place, keeping both files. What to do without a
+  backup. A separate administrator-Command-Prompt route for the protected machine area.
+
+**Not changed (out of scope):** the quarantine size total still includes missing or changed items.
+Codex rated this a display clarity issue, not a blocker.
+
+**Restricted or removed in this round:**
+- Show in folder for the machine-wide quarantine (Put back only).
+- Quarantine on ReFS.
+- In-app update when Nestsweep can't read its own exe, or when a `.failed` without recorded
+  provenance is present.
+
+**Release blockers after this round:** the same procedural gates as round 6. Codex verifies this
+commit; the full Windows suite passes in a disposable VM, including the elevated link run;
+RELEASE-CHECKLIST A–J passes on Windows 10 and 11; then the production key is provisioned in the
+exact candidate. No code-level blocker is known. That is a claim for verification, not a result.
+
+**Test evidence.**
+- **Linux:** 274 tests run, 15 skipped. The failing set is identical to the earlier baseline:
+  11 tests that need real Windows.
+- **New tests:**
+  - `PositiveProofTest`: 7 cases, 4 of them a reproduction paired with its negative control;
+  - `QuarantineRound7Test`: 12 cases, 2 of them Windows-only.
+- **Negative controls:** each of the ten round-7 defects was reintroduced on a scratch copy, and
+  the suite caught every one:
+  - the running version taken as proof;
+  - rollback without the hash;
+  - an unexplained `.failed` deleted;
+  - a missing manifest read as empty;
+  - an own-area read error hidden;
+  - no put-back policy at intake;
+  - ReFS accepted;
+  - Show following the record's text;
+  - the machine area showable;
+  - a bare `explorer.exe`.
+- **Not established here:** the Windows-only tests (real volume type, the real Explorer path),
+  native link refusal, and everything in the packaged VM checklist.

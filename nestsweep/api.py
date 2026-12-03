@@ -14,6 +14,7 @@ Changes to the PC go through @_changes, enforced here rather than only in the UI
 """
 from __future__ import annotations
 
+import ctypes
 import functools
 import json
 import os
@@ -77,6 +78,19 @@ def _changes(recovery: bool = False):
         wrapper._changes = "recovery" if recovery else "change"
         return wrapper
     return deco
+
+
+def _explorer() -> str:
+    """Explorer by absolute path from the real Windows folder (GetSystemWindowsDirectoryW), never a bare
+    name that Windows would search for in the app's own and current folders first."""
+    buf = ctypes.create_unicode_buffer(260)
+    n = ctypes.windll.kernel32.GetSystemWindowsDirectoryW(buf, 260)
+    if not n or n >= 260:
+        raise OSError("couldn't find the Windows folder")
+    exe = os.path.join(buf.value, "explorer.exe")
+    if not os.path.isfile(exe):
+        raise OSError("couldn't find Explorer")
+    return exe
 
 
 class Api:
@@ -387,8 +401,8 @@ class Api:
     @_endpoint
     def qu_show(self, entry_id: str):
         """Open Explorer with the quarantined item selected (read-only: nothing is changed)."""
-        path = quarantine.location(entry_id)
-        subprocess.Popen(["explorer.exe", "/select,", path])
+        path = quarantine.location(entry_id)           # personal quarantine only, this record's own slot
+        subprocess.Popen([_explorer(), "/select,", path], close_fds=True)
         return True
 
     # ------------------------------------------------------------- performance (sleep mode)

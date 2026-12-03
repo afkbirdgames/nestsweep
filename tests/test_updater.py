@@ -195,7 +195,8 @@ class HealthAndRollbackTest(unittest.TestCase):
             self.addCleanup(p.stop)
         self.pending = {"txn": "abc123", "from": "1.0.4", "to": updater.__version__, "exe": str(self.cur),
                         "old": str(self.old), "time": 100.0, "phase": "launched",
-                        "watcher": {"pid": 4242, "created": 1}}
+                        "watcher": {"pid": 4242, "created": 1},
+                        "sha256": hashlib.sha256(b"new").hexdigest(), "from_sha256": hashlib.sha256(b"old").hexdigest()}
 
     def ack(self, **over):
         updater.health_file().write_text(json.dumps({"txn": "abc123", "version": updater.__version__, "pid": 50,
@@ -348,10 +349,11 @@ class HealthAndRollbackTest(unittest.TestCase):
             updater.rollback(dict(self.pending), None, st, launch=False)
         self.assertEqual(self.cur.read_bytes(), b"old")
         self.assertEqual(updater.failed_path(self.cur).read_bytes(), b"new")
-        updater.recover(updater.State({}), exe=str(self.cur))          # not self-checked yet: kept
+        updater.recover(st, exe=str(self.cur))                         # not self-checked yet: kept
         self.assertTrue(updater.failed_path(self.cur).exists())
-        updater.recover(updater.State({}), healthy=True, exe=str(self.cur))   # no transaction: the moved-aside build goes
+        updater.recover(st, healthy=True, exe=str(self.cur))           # recorded by the rollback: removed
         self.assertFalse(updater.failed_path(self.cur).exists())
+        self.assertIsNone(st.get("update_failed_file"))
 
     def test_new_copy_exiting_early_rolls_back_without_waiting(self):
         st = updater.State({"update_pending": dict(self.pending)})
@@ -393,6 +395,81 @@ class HealthAndRollbackTest(unittest.TestCase):
         with self.assertRaises(OSError):
             updater.swap(self.cur, new)
         self.assertEqual(self.cur.read_bytes(), b"new")
+
+
+class PositiveProofTest(unittest.TestCase):
+    """Round 7 (Codex blocker 1): the record is cleared only on positive proof that the previous
+    exe is at the main path. Each case has its negative control (the proof present)."""
+    setUp = HealthAndRollbackTest.setUp
+    def test_running_old_version_is_not_proof_of_the_file(self):
+        """Reproduction: launch failed, rollback blocked; the old process still runs (reporting the
+        main path) while the main path holds the replacement. A retry's preflight kept clearing."""
+        st = updater.State({"update_pending": dict(self.pending)})
+        self.assertIsNotNone(updater.recover(st, healthy=False, exe=str(self.cur), version="1.0.4"))
+        self.assertIsNotNone(st.get("update_pending"))
+        self.cur.write_bytes(b"old")                                   # control: the previous exe really is back
+        self.assertIsNone(updater.recover(st, healthy=False, exe=str(self.cur), version="1.0.4"))
+
+    def test_rollback_without_old_needs_the_previous_hash(self):
+        """Not "anything but the new build": a third file at the main path is not the previous exe."""
+        self.old.unlink()
+        self.cur.write_bytes(b"something else")
+        st = updater.State({"update_pending": dict(self.pending)})
+        self.assertFalse(updater.rollback(dict(self.pending), None, st, launch=False))
+        self.assertIsNotNone(st.get("update_pending"))
+        self.cur.write_bytes(b"old")                                   # control
+        self.assertTrue(updater.rollback(dict(self.pending), None, st, launch=False))
+        self.assertIsNone(st.get("update_pending"))
+
+    def test_records_without_the_previous_hash_are_kept(self):
+        rec = {k: v for k, v in self.pending.items() if k != "from_sha256"}
+        self.cur.write_bytes(b"old")
+        st = updater.State({"update_pending": rec})
+        self.assertIsNotNone(updater.recover(st, healthy=True, exe=str(self.cur), version="1.0.4"))
+
+    def test_self_restore_only_moves_the_verified_previous_exe(self):
+        self.cur.unlink()
+        self.old.write_bytes(b"not the previous exe")
+        st = updater.State({"update_pending": dict(self.pending)})
+        with mock.patch.object(common, "instance_lock_handle", return_value=1):
+            self.assertIsNotNone(updater.recover(st, healthy=True, exe=str(self.old), version="1.0.4"))
+            self.assertFalse(self.cur.exists())
+            self.old.write_bytes(b"old")                               # control
+            self.assertIsNone(updater.recover(st, healthy=True, exe=str(self.old), version="1.0.4"))
+        self.assertEqual(self.cur.read_bytes(), b"old")
+
+    def test_unexplained_failed_file_is_preserved(self):
+        """Reproduction: a healthy start with empty state deleted Nestsweep.exe.failed."""
+        failed = updater.failed_path(self.cur)
+        failed.write_bytes(b"someone's copy")
+        updater.recover(updater.State({}), healthy=True, exe=str(self.cur))
+        self.assertEqual(failed.read_bytes(), b"someone's copy")
+        st = updater.State({"update_failed_file": {"path": str(failed), "sha256": hashlib.sha256(b"other").hexdigest()}})
+        updater.recover(st, healthy=True, exe=str(self.cur))           # recorded, but the hash differs
+        self.assertTrue(failed.exists())
+        st = updater.State({"update_failed_file": {"path": str(failed),
+                                                   "sha256": hashlib.sha256(b"someone's copy").hexdigest()}})
+        updater.recover(st, healthy=True, exe=str(self.cur))           # control: recorded provenance
+        self.assertFalse(failed.exists())
+
+    def test_finish_never_removes_failed(self):
+        failed = updater.failed_path(self.cur)
+        failed.write_bytes(b"kept")
+        st = updater.State({"update_pending": dict(self.pending)})
+        with mock.patch.object(common, "process_state", return_value="gone"):
+            self.assertIsNone(updater.recover(st, healthy=True, exe=str(self.cur)))
+        self.assertFalse(self.old.exists())
+        self.assertEqual(failed.read_bytes(), b"kept")
+
+    def test_refusal_names_the_folder(self):
+        info = {"available": True, "verified": True, "latest": "1.2.0", "sha256": SHA, "size": len(EXE),
+                "exe_url": updater.RELEASE_DOWNLOAD + "v1.2.0/Nestsweep.exe", "page": "x"}
+        with mock.patch.object(common, "FROZEN", True), mock.patch.object(common, "is_admin", return_value=False), \
+                mock.patch.object(common, "process_created", return_value=1), \
+                mock.patch.object(updater.sys, "executable", str(self.cur)), self.assertRaises(RuntimeError) as e:
+            updater.install(info, state=updater.State({}))
+        self.assertIn("Nestsweep.exe.old", str(e.exception))
+        self.assertIn(str(self.tmp), str(e.exception))
 
 
 class ProcessStateTest(unittest.TestCase):

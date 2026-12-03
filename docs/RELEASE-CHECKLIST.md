@@ -28,10 +28,21 @@ rows in G show that, and only for the Windows builds and virtual disks they were
   it.
 - **Test builds:** the candidate commit with exactly two lines changed. `REPO` points at the test
   feed, and `PUBLIC_KEYS` holds only the test key. Attach the diff to the results.
-- **Test feed:** a **public** GitHub repository created for this (for example
-  `afkbirdgames/nestsweep-update-test`). The updater fetches anonymously, so a private repository
-  can't be read. Releases published there carry the same assets as production: `Nestsweep.exe`,
-  `Nestsweep.exe.sha256`, `Nestsweep.release.json`.
+- **Test feed:** a **public fork** of the repository made for this (for example
+  `afkbirdgames/nestsweep-update-test`), with GitHub Actions enabled.
+  - The updater fetches anonymously, so a private repository can't be read.
+  - Test builds are produced by the fork's own `build.yml`, so each one carries a real build
+    attestation for the fork.
+  - Releases published there carry the same assets as production: `Nestsweep.exe`,
+    `Nestsweep.exe.sha256`, `Nestsweep.release.json`.
+  - **Release immutability stays off in the fork.** Each broken `1.0.6` can then be served in turn:
+    delete the previous `v1.0.6` release and its tag, push the next broken build's commit as
+    `v1.0.6`, and sign and publish it. Restoring the VM snapshot resets only the client; the feed is
+    reset by this delete-and-republish step.
+- **Signing test releases:** use a separate copy of `tools/release_sign.py` (outside the repo) with
+  `REPO` set to the fork, so its attestation check (`--repo` and `--cert-identity`) names the fork's
+  workflow. Sign with the test key file. Never point the real tool or the production key at the
+  fork.
 - **Versions:** three-part only (the updater and signer reject `1.0.5.1`). Installed test client:
   `1.0.5`. Good update: `1.0.6`. Broken updates: `1.0.6`, each from a restored snapshot. Second good
   update after a failure: `1.0.7`.
@@ -40,7 +51,7 @@ rows in G show that, and only for the Windows builds and virtual disks they were
 
 | # | Check | Pass when |
 |---|---|---|
-| A1 | Full Windows test suite | In a disposable Windows x64 VM, install the **complete** `requirements-build.lock`, set `GITHUB_ACTIONS=1` (so the Task Scheduler test runs), then run `python -m unittest discover -s tests -v`, unmodified. Result: 0 failures, 0 errors. Every skip is listed with its reason. None of these may be skipped: `TaskBackupTest`, `QuarantineShortcutTest`, `QuarantineInterruptionTest`, `ProcessStateTest.test_real_processes`. Attach `test.log`. |
+| A1 | Full Windows test suite | In a disposable Windows x64 VM, install the **complete** `requirements-build.lock`, set `GITHUB_ACTIONS=1` (so the Task Scheduler test runs), then run `python -m unittest discover -s tests -v`, unmodified. Result: 0 failures, 0 errors. Every skip is listed with its reason. None of these may be skipped: `TaskBackupTest`, `QuarantineShortcutTest`, `QuarantineInterruptionTest`, `QuarantineRound7Test` (including `test_real_system_volume_is_ntfs` and `test_real_explorer_path`), `PositiveProofTest`, `ProcessStateTest.test_real_processes`. Run it once more from an elevated prompt (or with Developer Mode on) so the link and junction tests run too; on that run no test may be skipped for being unable to create a link. Attach both `test.log` files. |
 | A2 | CI on the candidate | The `build.yml` run for the candidate commit is green (lint, tests, notices, build, `check_release`). |
 | A3 | Independent review | Codex has verified the candidate commit, and nothing it raises is a release blocker in docs/REMEDIATION.md. |
 | A4 | Repository settings | Release immutability is on, a `v*` tag ruleset is limited to the maintainer, and the maintainer has 2FA on. |
@@ -52,7 +63,7 @@ rows in G show that, and only for the Windows builds and virtual disks they were
 | B1 | Key generated offline | `release_sign.py keygen` has run on the maintainer's PC. The key file and its passphrase are backed up offline. No private key is in the repo or in CI. |
 | B2 | Public key in the candidate | `PUBLIC_KEYS` holds exactly the production key, the README shows its fingerprint, and `tools/check_release.py` passes on the tag build. |
 | B3 | Test key refused by production | The production candidate, pointed at the test feed (`REPO` changed only), ignores a test-key-signed 1.0.6, and offers no update. |
-| B4 | Tampering refused | A test build ignores a test-feed 1.0.6 if any of these is wrong: the exe has one byte changed, the manifest has one byte changed, or the manifest is signed with a third key. |
+| B4 | Tampering refused | (a) Manifest changed by one byte, or signed with a third key: the test build offers no update. (b) Manifest valid but the exe changed by one byte: the update is offered, and **Update now** refuses at install ("doesn't match the signed release"). Nothing next to Nestsweep changes. |
 
 ## C. First hop from v1.0.4 (before publishing)
 
@@ -64,7 +75,7 @@ production publishing channel. The Ed25519 signature protects every update after
 |---|---|---|
 | C1 | The draft is exactly the candidate | The `v1.0.5` tag is the candidate commit. `gh attestation verify` passes for the draft's exe. The draft exe's embedded `PUBLIC_KEYS` matches B2. The exe's SHA-256 equals the value in `Nestsweep.exe.sha256` and the hash in `Nestsweep.release.json`. |
 | C2 | PyInstaller handoff, isolated | Rebuild v1.0.4 from its tag with only `REPO` pointed at the test feed, using the PyInstaller version of the original v1.0.4 build. It updates in-app to a candidate test build published there, with a `Nestsweep.exe.sha256` written the way `build.yml` writes it. Process Explorer shows the new process restarting once and running from its own `_MEI…` folder. It shows the new UI, with no "couldn't start cleanly". |
-| C3 | Rebuilt `.old` kept | After C2, the rebuilt v1.0.4 `Nestsweep.exe.old` is **kept**: its hash isn't one of the published ones. **Update now** names it and says to move it to another folder. Move it away, and **Update now** proceeds. |
+| C3 | Rebuilt `.old` kept | After C2, the rebuilt v1.0.4 `Nestsweep.exe.old` is **kept**: its hash isn't one of the published ones. Publish a verified 1.0.6 on the feed so an update is offered. **Update now** names `Nestsweep.exe.old` and the folder, and says to move it to another folder. Move it away, and **Update now** proceeds. |
 | C4 | Recovery guidance ready | docs/RECOVERY.md is published (the README links it) and G2 has passed with it. |
 
 ## D. Successful update (test key, test feed)
@@ -117,7 +128,7 @@ Pass for every row:
 | G3 | New copy started, before it is ready | The new build starts. With a good build it finishes the update. With an E2/E3 build it puts 1.0.5 back by itself, because no watcher is left. |
 | G4 | After the acknowledgement, before the old process exits | The new build starts; `.old` is removed at its next start. |
 | G5 | During rollback, after the previous exe is put back but before the record is cleared (x64dbg breakpoint after the rollback's `MoveFileExW`) | 1.0.5 starts and clears the record. |
-| G6 | During rollback, after the unhealthy exe was moved aside (the F2 case, with a breakpoint after the first rename) | Following RECOVERY.md (or starting the remaining build), 1.0.5 is back. `Nestsweep.exe.failed` is removed at a later start. |
+| G6 | During rollback, after the unhealthy exe was moved aside. Force the fallback directly: in x64dbg, make the rollback's first `MoveFileExW` (`.old` over `Nestsweep.exe`) return FALSE (`RAX=0`, last error 5). The fallback then renames `Nestsweep.exe` to `.failed`. Reset right after that rename | `Nestsweep.exe` is missing, and `.old` and `.failed` are present. Following RECOVERY.md row 1 brings 1.0.5 back, and the record clears once its hash matches. `Nestsweep.exe.failed` is removed at a later start, because the rollback recorded its provenance before moving it. A `.failed` without that record is kept. |
 | G7 | Failed swap and failed undo (x64dbg breakpoint on the 2nd `MoveFileExW`; create a folder named `Nestsweep.exe`, then continue) | The install fails and `update_pending` stays. Remove the folder, then follow RECOVERY.md row 1. 1.0.5 starts and clears the record. |
 | G8 | Early crash with no watcher: E1 build, kill the old process right after the new one starts | No automatic recovery is possible (the crash is before Python runs Nestsweep's code). RECOVERY.md row 2 brings 1.0.5 back. |
 | G9 | Kill only the old (watching) process right after a good new build starts | The new build finishes the update at its next start, not earlier. |
@@ -133,11 +144,11 @@ Run H1–H6 in **both** areas: per-user (standard account, leftover under the pr
 | H1 | Move in | After uninstalling a test program, its leftover folder and Start Menu shortcut are moved into quarantine and listed under "Removed leftovers". |
 | H2 | Put back | The folder and the shortcut each go back to their exact original paths, and the shortcut still opens its target. |
 | H3 | Delete for good (shortcut) | The shortcut's slot is removed. Nothing outside the quarantine folder changes. |
-| H4 | Folders aren't deleted permanently | A quarantined folder offers **Put back** and **Show in folder**, but not **Delete for good**. Show in folder opens Explorer on it. After deleting it there, the item shows "no longer in quarantine", and **Forget** removes the line. |
+| H4 | Folders aren't deleted permanently | **Per-user area:** a quarantined folder offers **Put back** and **Show in folder**, but not **Delete for good**. Show in folder opens Explorer on that item inside its own numbered folder (Process Explorer shows `C:\Windows\explorer.exe` started by full path). After deleting it there, the item shows "no longer in quarantine", and **Forget** removes the line. **Machine area:** only **Put back** is offered (no Show in folder). Run `icacls "%ProgramData%\Nestsweep\Quarantine"` before H1 and after H7: the output is identical. |
 | H5 | File in use | Hold a quarantined shortcut open without delete sharing (PowerShell `[IO.File]::Open(path,'Open','Read','Read')`). **Delete for good** fails and the item stays intact and restorable. After the handle is closed, it succeeds. |
 | H6 | Replaced item | Replace a quarantined item with another of the same name. It shows as not the item that was moved in, offers only **Show in folder**, and Put back, Delete and Forget are all refused. |
-| H7 | Damaged records | Truncate `manifest.json` (Notepad: delete half, save). The Uninstaller page shows the "can't be read" notice, and a new uninstall leaves its leftovers in place. `manifest.json` is unchanged. Following RECOVERY.md's quarantine steps restores the listing from `manifest.json.bak`. |
-| H8 | Untrusted machine area | Grant Users write access to `%ProgramData%\Nestsweep\Quarantine`: machine-quarantine moves and changes are refused with the "can be changed by non-administrators" message. |
+| H7 | Damaged or missing records | In each area, run each case separately: (a) truncate `manifest.json`; (b) rename it away, leaving `manifest.json.bak`; (c) delete both, leaving item folders; (d) hold it open with no sharing (PowerShell `[IO.File]::Open(path,'Open','Read','None')`). Each time, the Uninstaller page shows the "can't be read" notice; a backup is mentioned only in (a) and (b). A new uninstall leaves its leftovers in place, and `manifest.json.bak` is unchanged. RECOVERY.md's steps for that area then restore the listing: Explorer for the personal area, an administrator Command Prompt for the machine area. The machine area's `icacls` output is unchanged (as in H4). |
+| H8 | Untrusted machine area (run last: it changes the ACL on purpose) | Grant Users write access to `%ProgramData%\Nestsweep\Quarantine`: machine-quarantine moves and changes are refused with the "can be changed by non-administrators" message. |
 
 ## I. Earlier VM gates (still required)
 

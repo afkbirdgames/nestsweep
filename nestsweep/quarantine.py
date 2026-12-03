@@ -97,21 +97,44 @@ def _drive(path: str) -> str:
 
 
 class QuarantineDamaged(OSError):
-    """The quarantine's record file exists but can't be read. Nothing may be written until it is
-    repaired, or records of items still in quarantine would be lost."""
+    """The quarantine's records can't be read, or are missing while quarantined items or a backup
+    are still there. Nothing may be written until they are repaired (docs/RECOVERY.md), or records
+    of items still in quarantine would be lost."""
     def __init__(self, path: Path, why: str):
         self.path = path
+        bak = path.with_name(path.name + ".bak")
+        extra = f" A copy of the earlier records is in {bak.name} next to it." if bak.exists() else ""
         super().__init__(f"Nestsweep can't read its quarantine records ({path}: {why}). Nothing in quarantine was "
-                         f"changed. A copy of the previous records is in {path.name}.bak next to it.")
+                         f"changed.{extra}")
+
+
+def _has_payload(root: Path) -> bool:
+    """Something that records could be about is still in this area: a non-empty item folder (named
+    by a record id) or a staged folder. An empty item folder (a crash before its record was
+    written) holds nothing to lose. If the area can't be listed, assume there is something."""
+    try:
+        for c in root.iterdir():
+            if c.name.endswith(".purging") and _ID.match(c.name[:-8]):
+                return True
+            if _ID.match(c.name) and (not c.is_dir() or c.is_symlink() or any(c.iterdir())):
+                return True
+        return False
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
 
 
 def _load(root: Path) -> list[dict]:
-    """The records, or [] only when no manifest exists. Unreadable or malformed: QuarantineDamaged.
-    No access (another account's admin-only folder): PermissionError."""
+    """The records. [] only when there is no manifest AND nothing else that records could be about
+    (no backup, no item folders). Missing-but-items-remain, unreadable or malformed:
+    QuarantineDamaged. No access: PermissionError (callers decide, see _load_area)."""
     path = root / MANIFEST
     try:
         raw = path.read_bytes()
     except FileNotFoundError:
+        if path.with_name(MANIFEST + ".bak").exists() or _has_payload(root):
+            raise QuarantineDamaged(path, "it is missing, but quarantined items or a backup of it are still there")
         return []
     except PermissionError:
         raise
@@ -124,6 +147,18 @@ def _load(root: Path) -> list[dict]:
     if not isinstance(data, list) or not all(isinstance(x, dict) for x in data):
         raise QuarantineDamaged(path, "not a list of records")
     return data
+
+
+def _load_area(root: Path) -> list[dict]:
+    """How every operation reads an area. Your own area must be readable: any failure there is
+    reported as damage. Only the machine area, when not running as administrator, may be
+    unreadable (it is admin-only by design); that raises PermissionError and is skipped."""
+    try:
+        return _load(root)
+    except PermissionError as e:
+        if _is_machine(root) and not common.is_admin():
+            raise
+        raise QuarantineDamaged(root / MANIFEST, f"it can't be opened ({e.strerror or e})")
 
 
 def _write_durable(path: Path, data: bytes) -> None:
@@ -153,8 +188,11 @@ def move_in(path: str, program: str, kind: str, size: int = 0, expect=None) -> d
     if safety.is_reparse(path) or safety.is_protected_dir(path) or safety.is_inside_windows(path):
         raise PermissionError("protected location")
     root = _root_for(path, create=True)
-    if not safety.stable_file_ids(str(root)):
-        raise OSError("this drive's file system can't identify moved items reliably, so it was left in place")
+    if not safety.ntfs_volume(str(root)):
+        raise OSError("Nestsweep only quarantines items on NTFS drives (where a moved item can be recognised "
+                      "again), so it was left in place")
+    # Exactly the check a later Put back applies: never accept what couldn't be put back.
+    _check_destination(root, os.path.abspath(path))
     if _drive(str(root)) != _drive(path):
         raise OSError("it's on a different drive from Nestsweep's quarantine, so it couldn't be moved "
                       "somewhere it can be restored from. It was left in place.")
@@ -164,11 +202,11 @@ def move_in(path: str, program: str, kind: str, size: int = 0, expect=None) -> d
         raise safety.ChangedSinceScan(f"{path} changed since it was reviewed, so it was left alone")
     entry = {"id": uuid.uuid4().hex[:12], "original": os.path.abspath(path), "program": program, "kind": kind,
              "size": size, "time": time.strftime("%Y-%m-%d %H:%M:%S"), "ident": pre[:2]}
+    entries = _prune(root, _load_area(root))       # read (and refuse if damaged) before anything is created
     slot = root / entry["id"]
     slot.mkdir()
     stored = slot / os.path.basename(entry["original"].rstrip("\\/"))
     entry["stored"] = str(stored)
-    entries = _prune(root, _load(root))
     # Recorded, identity included, before anything moves: whatever happens next, a moved item
     # always has a record that Put back and Delete for good accept.
     _save(root, entries + [entry])
@@ -219,39 +257,64 @@ def _staging(root: Path, entry_id: str) -> Path:
     return root / f"{entry_id}.purging"
 
 
+def _slot_path(root: Path, e: dict) -> Path | None:
+    """Where this record's item must be: built from the root, a valid id and the original name.
+    Never the record's own `stored` text. None if the record can't name a slot."""
+    eid, original = e.get("id"), str(e.get("original") or "")
+    if not (isinstance(eid, str) and _ID.match(eid)) or not os.path.basename(original.rstrip("\\/")):
+        return None
+    return root / eid / os.path.basename(original.rstrip("\\/"))
+
+
 def _slot_ok(root: Path, e: dict) -> bool:
-    original = str(e.get("original") or "")
-    stored = Path(str(e.get("stored") or ""))
-    expected = root / str(e.get("id")) / os.path.basename(original.rstrip("\\/"))
-    return bool(original) and os.path.normcase(os.path.abspath(stored)) == os.path.normcase(os.path.abspath(expected))
+    expected = _slot_path(root, e)
+    stored = str(e.get("stored") or "")
+    return expected is not None and bool(stored) and \
+        os.path.normcase(os.path.abspath(stored)) == os.path.normcase(os.path.abspath(expected))
 
 
 def state_of(root: Path, e: dict) -> str:
+    """One state per record, from the same checks restore and purge apply (_checked_stored)."""
     if e.get("state") == "purging":
-        on_disk = os.path.lexists(str(e.get("stored") or "")) or os.path.lexists(_staging(root, str(e.get("id"))))
-        return "purging" if on_disk else "missing"
+        return "purging" if _show_target(root, e, any_area=True) else "missing"
     stored = str(e.get("stored") or "")
     if stored and os.path.lexists(stored):
         if not e.get("ident"):
             return "unverifiable"
-        if not _slot_ok(root, e) or safety.is_reparse(stored):
-            return "changed"
         try:
-            now = list(safety.file_identity(stored, is_dir=e.get("kind") == "folder")[:2])
-        except OSError:
+            _checked_stored(root, e)
+            return "intact"
+        except PermissionError:
             return "changed"
-        return "intact" if now == list(e["ident"])[:2] else "changed"
     if os.path.lexists(str(e.get("original") or "")):
         return "pending"
     return "missing"
 
 
+def _show_target(root: Path, e: dict, any_area: bool = False) -> str | None:
+    """What Show in folder may open: only the personal quarantine (the machine area is admin-only;
+    browsing it in Explorer invites a permission change), only this record's own slot item or
+    staged folder (both built from root and id), and only through plain folders."""
+    if not any_area and _is_machine(root):
+        return None
+    eid = e.get("id")
+    if not (isinstance(eid, str) and _ID.match(eid)) or safety.is_reparse(str(root)):
+        return None
+    slot = root / eid
+    for candidate in (_slot_path(root, e), _staging(root, eid)):
+        if candidate is None or not os.path.lexists(candidate) or safety.is_reparse(str(candidate)):
+            continue
+        if candidate.parent == slot and (not slot.is_dir() or safety.is_reparse(str(slot))):
+            continue
+        return str(candidate)
+    return None
+
+
 def _actions(root: Path, e: dict, state: str) -> dict:
     eid = str(e.get("id"))
-    on_disk = os.path.lexists(str(e.get("stored") or "")) or os.path.lexists(_staging(root, eid))
     return {"restorable": state == "intact",
             "deletable": state == "intact" and e.get("kind") != "folder",
-            "showable": on_disk,
+            "showable": _show_target(root, e) is not None,
             "forgettable": state in ("pending", "missing") and not os.path.lexists(_staging(root, eid))}
 
 
@@ -261,7 +324,7 @@ def list_items() -> dict:
     out, damaged = [], []
     for root, where in ((user_root(), "user"), (machine_root(), "machine")):
         try:
-            entries = _load(root)
+            entries = _load_area(root)
         except QuarantineDamaged as e:
             damaged.append(str(e))
             continue
@@ -281,7 +344,7 @@ def _find(entry_id: str) -> tuple[Path, list[dict], dict]:
         raise FileNotFoundError("That item isn't in quarantine any more.")
     for root in (user_root(), machine_root()):
         try:
-            entries = _load(root)
+            entries = _load_area(root)
         except PermissionError:
             continue
         for e in entries:
@@ -294,12 +357,10 @@ def _find(entry_id: str) -> tuple[Path, list[dict], dict]:
 
 def _checked_stored(root: Path, e: dict) -> Path:
     """The stored item must sit directly in this record's own slot and be the object moved in."""
-    original = str(e.get("original") or "")
-    slot = root / e["id"]
-    stored = Path(str(e.get("stored") or ""))
-    expected = slot / os.path.basename(original.rstrip("\\/"))
-    if not original or os.path.normcase(os.path.abspath(stored)) != os.path.normcase(os.path.abspath(expected)):
+    expected = _slot_path(root, e)
+    if expected is None or not _slot_ok(root, e):
         raise PermissionError("the quarantine record doesn't match its own slot, so it was left alone")
+    slot, stored = expected.parent, expected
     if safety.is_reparse(str(slot)) or safety.is_reparse(str(stored)) or not os.path.lexists(stored):
         raise PermissionError("the quarantined item isn't a plain file or folder any more")
     ident = e.get("ident")
@@ -357,7 +418,7 @@ def restore(entry_id: str) -> str:
 
 
 def _delete_record(root: Path, entry_id: str) -> None:
-    _save(root, [x for x in _load(root) if x.get("id") != entry_id])
+    _save(root, [x for x in _load_area(root) if x.get("id") != entry_id])
 
 
 def _delete_file_bound(stored: Path, slot: Path, ident) -> None:
@@ -412,10 +473,12 @@ def forget(entry_id: str) -> None:
 
 
 def location(entry_id: str) -> str:
-    """Where the item is on disk, for Show in folder (the stored item, or a staged folder left by a
-    1.0.5 test build)."""
+    """What Show in folder opens (see _show_target). Refused for the machine area."""
     root, _, e = _find(entry_id)
-    for candidate in (str(e.get("stored") or ""), str(_staging(root, entry_id))):
-        if candidate and os.path.lexists(candidate):
-            return candidate
-    raise FileNotFoundError("That item isn't on disk any more.")
+    if _is_machine(root):
+        raise PermissionError("Show in folder isn't available for items in the protected (machine-wide) quarantine. "
+                              "Use Put back.")
+    target = _show_target(root, e)
+    if not target:
+        raise FileNotFoundError("That item isn't in its quarantine folder any more.")
+    return target
