@@ -110,39 +110,47 @@ function Invoke-Secedit([string[]] $a) {
     & secedit @a /quiet | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "secedit $($a[0]) failed with exit code $LASTEXITCODE" }
 }
-function Test-BatchLogonRight([string] $sid) {
+function Get-BatchLogonLine([string] $dir) {
+    $inf = Join-Path $dir "r.inf"
+    Invoke-Secedit @("/export", "/cfg", $inf, "/areas", "USER_RIGHTS")
+    return @(Get-Content $inf)
+}
+function Test-Holder([string] $token, [string] $sid, [string] $user) {
+    # secedit lists an account as *SID or by name (COMPUTER\name or name)
+    $t = $token.Trim()
+    return $t -ieq "*$sid" -or $t -ieq $user -or $t -ieq "$env:COMPUTERNAME\$user"
+}
+function Test-BatchLogonRight([string] $sid, [string] $user) {
     $dir = Join-Path $env:TEMP ("a1-rights-" + [guid]::NewGuid().ToString("N"))
     New-Item -ItemType Directory -Path $dir | Out-Null
     try {
-        Invoke-Secedit @("/export", "/cfg", "$dir\r.inf", "/areas", "USER_RIGHTS")
-        return [bool](Select-String -Path "$dir\r.inf" -Pattern ('^SeBatchLogonRight\s*=.*\*' + [regex]::Escape($sid) + '(,|\s*$)'))
+        $line = Get-BatchLogonLine $dir | Where-Object { $_ -match '^SeBatchLogonRight\s*=' } | Select-Object -First 1
+        if (-not $line) { return $false }
+        return [bool](($line -replace '^SeBatchLogonRight\s*=', '').Split(",") | Where-Object { Test-Holder $_ $sid $user })
     } finally { Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue }
 }
-function Set-BatchLogonRight([string] $sid, [bool] $grant) {
+function Set-BatchLogonRight([string] $sid, [string] $user, [bool] $grant) {
     $dir = Join-Path $env:TEMP ("a1-rights-" + [guid]::NewGuid().ToString("N"))
     New-Item -ItemType Directory -Path $dir | Out-Null
     try {
-        $inf = Join-Path $dir "rights.inf"
-        Invoke-Secedit @("/export", "/cfg", $inf, "/areas", "USER_RIGHTS")
-        $lines = Get-Content $inf
+        $lines = Get-BatchLogonLine $dir
         $i = [Array]::FindIndex([string[]]$lines, [Predicate[string]]{ param($l) $l -match '^SeBatchLogonRight\s*=' })
-        $entry = "*$sid"
-        if ($grant) {
-            if ($i -ge 0) { if ($lines[$i] -notmatch [regex]::Escape($entry)) { $lines[$i] = $lines[$i] + ",$entry" } }
-            else {
-                $p = [Array]::IndexOf([string[]]$lines, "[Privilege Rights]")
-                if ($p -lt 0) { throw "secedit export has no [Privilege Rights] section" }
-                $lines = $lines[0..$p] + @("SeBatchLogonRight = $entry") + $lines[($p + 1)..($lines.Count - 1)]
-            }
-        } elseif ($i -ge 0) {
-            $lines[$i] = ($lines[$i] -replace (",?" + [regex]::Escape($entry)), "") -replace "=\s*,", "= "
+        $holders = if ($i -ge 0) { @(($lines[$i] -replace '^SeBatchLogonRight\s*=', '').Split(",") | ForEach-Object { $_.Trim() } | Where-Object { $_ }) } else { @() }
+        $others = @($holders | Where-Object { -not (Test-Holder $_ $sid $user) })
+        $new = "SeBatchLogonRight = " + ((@($others) + $(if ($grant) { @("*$sid") } else { @() })) -join ",")
+        if ($i -ge 0) { $lines[$i] = $new }
+        else {
+            $p = [Array]::IndexOf([string[]]$lines, "[Privilege Rights]")
+            if ($p -lt 0) { throw "secedit export has no [Privilege Rights] section" }
+            $lines = $lines[0..$p] + @($new) + $lines[($p + 1)..($lines.Count - 1)]
         }
+        $inf = Join-Path $dir "rights.inf"
         Set-Content -Path $inf -Value $lines -Encoding Unicode
         Invoke-Secedit @("/configure", "/db", (Join-Path $dir "a1.sdb"), "/cfg", $inf, "/areas", "USER_RIGHTS")
     } finally {
         Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
     }
-    if ((Test-BatchLogonRight $sid) -ne $grant) { throw "the batch-logon right for $sid isn't $(if ($grant) {'granted'} else {'removed'})" }
+    if ((Test-BatchLogonRight $sid $user) -ne $grant) { throw "the batch-logon right for $user ($sid) isn't $(if ($grant) {'granted'} else {'removed'})" }
 }
 
 # ---- ACL entries for the temporary user on the checkout and output folder
@@ -169,7 +177,7 @@ function Invoke-AsTempUser([string] $n) {
     $granted = @()
     try {
         Add-LocalGroupMember -Group "Users" -Member $user -ErrorAction SilentlyContinue
-        Set-BatchLogonRight $sid $true
+        Set-BatchLogonRight $sid $user $true
         foreach ($p in $Repo, $OutDir) { Grant-Folder $p $sid; $granted += $p }
         $cmd = Write-RunScript $n
         $action = New-ScheduledTaskAction -Execute "cmd.exe" -Argument "/c `"$cmd`""
@@ -199,7 +207,7 @@ function Invoke-AsTempUser([string] $n) {
         Unregister-ScheduledTask -TaskName $task -Confirm:$false -ErrorAction SilentlyContinue
         if (Get-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue) { Note-Cleanup "scheduled task $task remains" }
         foreach ($p in $granted) { Revoke-Folder $p $sid $user }
-        try { Set-BatchLogonRight $sid $false } catch { Note-Cleanup "batch-logon right: $_" }
+        try { Set-BatchLogonRight $sid $user $false } catch { Note-Cleanup "batch-logon right: $_" }
         Remove-LocalUser -Name $user -ErrorAction SilentlyContinue
         if (Get-LocalUser -Name $user -ErrorAction SilentlyContinue) { Note-Cleanup "temporary user $user remains" }
         $prof = Get-CimInstance Win32_UserProfile | Where-Object { $_.SID -eq $sid }

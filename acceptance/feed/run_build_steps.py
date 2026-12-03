@@ -27,7 +27,12 @@ def main(argv=None) -> int:
     ap.add_argument("--job", required=True)
     ap.add_argument("--cwd", required=True)
     ap.add_argument("--tag", required=True)
+    ap.add_argument("--skip", action="append", default=[], help="a step name to skip, loudly (repeatable)")
     a = ap.parse_args(argv)
+    names = [st.get("name") for st in yaml.safe_load(Path(a.workflow).read_text(encoding="utf-8"))["jobs"][a.job]["steps"]]
+    for n in a.skip:
+        if n not in names:
+            raise SystemExit(f"--skip {n!r}: no such step")
     ctx = {"github.ref_type": "tag", "github.ref_name": a.tag, "github.ref": f"refs/tags/{a.tag}"}
     conditions = {"github.ref_type == 'tag'": True}
 
@@ -48,6 +53,9 @@ def main(argv=None) -> int:
             if str(st["if"]).strip() not in conditions:
                 raise SystemExit(f"step {i} ({name}): unsupported condition {st['if']!r}")
             print(f"::group::[{i}] skipped by its condition: {name}\n::endgroup::")
+            continue
+        if name in a.skip:
+            print(f"::warning::[{i}] SKIPPED on request: {name}")
             continue
         if "uses" in st:
             print(f"[{i}] action (not run here): {name}  {st.get('with') or ''}")
