@@ -796,3 +796,53 @@ released. A valid-JSON/invalid-record case is added.
 
 **Release path from here:** packaged VM acceptance with both Windows logs (A1), then the production
 key in a new exact candidate. Neither is part of this commit.
+
+## Round 9: two reproduced gaps (response to the review of `daefc47`)
+
+Codex's Windows run of `daefc47` (x64 build 26300, standard user, `GITHUB_ACTIONS=1`): of 284
+tests, 279 ran, 270 passed, 9 skipped (link privilege) and 0 failed. All four round-8 retests
+passed, including Show through a real junction above the root. Both new findings were confirmed
+against the code. Each was fixed at the rule rather than for the reported example, within the
+existing design.
+
+| # | Finding | Status | Change |
+|---|---|---|---|
+| 1 | Rollback checked `.old` before waiting for the new copy to stop and for the lock, then renamed it without checking again | **Fixed** | The initial check stays. `_old_is_previous` runs again under the lock, immediately before the replacement. On the compensating path it runs before the new exe is moved aside, and again right before `.old` goes in. If that last check fails, the move-aside is undone. Any failure leaves both executables and the record in place |
+| 2 | An original ending in a dot segment made `_slot_path` name the quarantine root, which Show then selected | **Fixed at the rule** | `safety.valid_name` is one Windows file-name rule. It rejects empty, `.`, `..`, separators, colons (drives and streams), wildcard and control characters, trailing dots or spaces, device names (CON, NUL, COM1–9, LPT1–9, CONIN$, …, with or without an extension) and names over 255 characters. `safety.leaf` extracts the last component the same way for Windows and POSIX paths. The rule is applied by record parsing (`_record_problem`), intake (`move_in` refuses an item whose name fails it), and slot construction (`_slot_path`). `_in_its_slot` then requires the normalised target to be exactly the item inside its own numbered slot, directly inside the root, or exactly the legacy staging folder. `_checked_stored` (state, put back, delete) and `_show_target` (Show) both apply it |
+
+**Residual, documented.** Verification and the following rename are separate system calls.
+Something running as the same user could, in principle, rewrite `.old` in the instant between
+them. The window is now as short as two adjacent calls, under the lock. Closing it entirely would
+need a handle-based replace, which is beyond this release's scope.
+
+**Checklist.** A1's never-skipped list adds the two new test classes. It also names the one
+Windows skip that is there by design. Nothing else changed.
+
+**Test evidence.**
+- **Linux:** 291 tests run, 15 skipped. The failing set is identical to the earlier baseline:
+  11 tests that need real Windows.
+- **New tests:**
+  - `Round9RecheckTest`: 3 cases. They cover `.old` changed during the lock wait (with a control),
+    `.old` changed after the move-aside (undo verified), and the compensating-path control.
+  - `QuarantineRound9Test`: 4 cases.
+    - The name-rule table: 26 rejected names and 11 accepted ones.
+    - Records ending in `..`, `.`, `CON` and `trail.` (the reproduction, with a control).
+    - Exact-child enforcement, even when the record's identity matches what a sneaky path
+      resolves to, plus the legacy staging control.
+    - Intake refusing ambiguous names, with a control. This one is skipped on Windows, which
+      won't create those names.
+- **Negative controls:** seven round-9 defects were reintroduced on a scratch copy, one at a time.
+  The suite catches six of them:
+  - no recheck after the lock;
+  - a compensating path without recheck and undo;
+  - device names accepted;
+  - Show without the exact-child check;
+  - operations without the exact-child check (caught once the test was sharpened so that identity
+    can't mask it);
+  - intake accepting ambiguous names.
+
+  The seventh, removing the explicit `.`/`..` test, changes nothing: the trailing-dot rule already
+  rejects both names.
+
+**Release path:** packaged VM acceptance, starting with A1's two Windows runs, then the production
+key in a new exact candidate.

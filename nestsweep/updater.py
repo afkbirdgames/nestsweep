@@ -783,17 +783,28 @@ def rollback(pending: dict, proc=None, state: State | None = None, launch=True) 
         return False             # another Nestsweep is running: leave everything for the next start
     if not _owns(pending, state):
         return False             # someone else resolved it while we waited
-    if old.exists():
+    if old.exists() or old.is_symlink():
+        # Verified again now that the lock is held, immediately before the replacement: exe.old may
+        # have changed while we waited for the new copy to stop or for the lock.
+        if not _old_is_previous(pending):
+            return False
         try:
             os.replace(old, cur)                 # one step: the previous version is back
         except OSError:
             failed = failed_path(cur)            # the new copy is still running: move it aside first
             if failed.exists():
                 return False                     # never overwrite an existing .failed; next start
+            if not _old_is_previous(pending):
+                return False
             # Provenance first, so a later healthy start can tell this .failed is ours to remove.
             state.set("update_failed_file", {"path": str(failed), "sha256": pending.get("sha256")})
             os.replace(cur, failed)
+            if not _old_is_previous(pending):
+                os.replace(failed, cur)          # undo: the new exe goes back where it was
+                return False
             os.replace(old, cur)
+    elif not _previous_in_place(pending):
+        return False
     if not _previous_in_place(pending):
         return False                             # the previous exe isn't verifiably back: keep the record
     _remove_download(pending)

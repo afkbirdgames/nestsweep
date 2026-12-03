@@ -532,6 +532,64 @@ class Round8OldVerificationTest(unittest.TestCase):
         self.assertFalse(self.old.exists())
 
 
+class Round9RecheckTest(unittest.TestCase):
+    """Codex's review of daefc47, blocker 1: exe.old is verified again after the wait, under the
+    lock, immediately before each replacement, on the compensating path too."""
+    setUp = HealthAndRollbackTest.setUp
+
+    def changed_while_waiting(self):
+        def acquire(wait=30):
+            self.old.write_bytes(b"swapped during the wait")
+            return True
+        return mock.patch.object(common, "acquire_instance_lock", side_effect=acquire)
+
+    def test_old_changed_during_the_lock_wait_is_not_installed(self):
+        """Reproduction: changed during a simulated lock wait; the rename installed it."""
+        st = updater.State({"update_pending": dict(self.pending)})
+        with self.changed_while_waiting():
+            self.assertFalse(updater.rollback(dict(self.pending), None, st, launch=False))
+        self.assertEqual((self.cur.read_bytes(), self.old.read_bytes()), (b"new", b"swapped during the wait"))
+        self.assertIsNotNone(st.get("update_pending"))
+        self.old.write_bytes(b"old")                                    # control: unchanged during the wait
+        self.assertTrue(updater.rollback(dict(self.pending), None, st, launch=False))
+        self.assertEqual(self.cur.read_bytes(), b"old")
+
+    def test_compensating_path_rechecks_and_undoes(self):
+        """The fallback (new exe still running) moves exe aside, then rechecks exe.old before
+        putting it in place; a change in between is undone."""
+        st = updater.State({"update_pending": dict(self.pending)})
+        real, calls = os.replace, []
+
+        def replace(a, b):
+            calls.append((os.path.basename(a), os.path.basename(b)))
+            if len(calls) == 1:
+                raise PermissionError("the new exe is still running")
+            r = real(a, b)
+            if len(calls) == 2:                                          # right after exe -> exe.failed
+                self.old.write_bytes(b"swapped after the move aside")
+            return r
+        with mock.patch.object(updater.os, "replace", replace):
+            self.assertFalse(updater.rollback(dict(self.pending), None, st, launch=False))
+        self.assertEqual(calls[-1], ("Nestsweep.exe.failed", "Nestsweep.exe"))   # undone
+        self.assertEqual((self.cur.read_bytes(), self.old.read_bytes()), (b"new", b"swapped after the move aside"))
+        self.assertFalse(updater.failed_path(self.cur).exists())
+        self.assertIsNotNone(st.get("update_pending"))
+
+    def test_compensating_path_control(self):
+        st = updater.State({"update_pending": dict(self.pending)})
+        real, calls = os.replace, []
+
+        def replace(a, b):
+            calls.append(1)
+            if len(calls) == 1:
+                raise PermissionError("the new exe is still running")
+            return real(a, b)
+        with mock.patch.object(updater.os, "replace", replace):
+            self.assertTrue(updater.rollback(dict(self.pending), None, st, launch=False))
+        self.assertEqual(self.cur.read_bytes(), b"old")
+        self.assertEqual(updater.failed_path(self.cur).read_bytes(), b"new")
+
+
 class ProcessStateTest(unittest.TestCase):
     """Round 5: "unknown" is never treated as "gone"."""
     def test_unreadable_means_unknown_and_counts_as_alive(self):

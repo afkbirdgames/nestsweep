@@ -350,6 +350,27 @@ def same_identity(expected, got, is_dir: bool) -> bool:
     return expected == got
 
 
+_RESERVED_NAMES = {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"} | \
+    {f"{d}{n}" for d in ("COM", "LPT") for n in list("123456789") + ["\u00b9", "\u00b2", "\u00b3"]}
+
+
+def valid_name(name: str) -> bool:
+    """A single, unambiguous Windows file name component: not empty, not "." or "..", no path
+    separators, drive or stream colons, wildcard or control characters, no trailing dot or space
+    (Windows silently drops them), not a device name (CON, NUL, COM1, LPT1, ... with or without an
+    extension), at most 255 characters."""
+    if not isinstance(name, str) or not name or len(name) > 255 or name in (".", ".."):
+        return False
+    if any(c in '<>:"/\\|?*' or ord(c) < 32 for c in name) or name[-1] in ". ":
+        return False
+    return name.split(".")[0].rstrip(" ").upper() not in _RESERVED_NAMES
+
+
+def leaf(path: str) -> str:
+    """The last component of a Windows or POSIX path, whichever separators it uses."""
+    return re.split(r"[\\/]", str(path).rstrip("\\/"))[-1]
+
+
 def fs_name(path: str) -> str:
     """The file system name of the volume holding `path` ("NTFS", "ReFS", "FAT32", ...), or ""."""
     root = os.path.splitdrive(os.path.abspath(path))[0] + "\\"

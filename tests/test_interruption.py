@@ -739,6 +739,74 @@ class QuarantineRound8Test(QuarantineTestBase):
         self.assertGreaterEqual(len(calls), 3)
 
 
+class QuarantineRound9Test(QuarantineTestBase):
+    """Codex's review of daefc47, blocker 2: one Windows file-name rule for records, intake and
+    slots; Show and every operation target exactly the record's own item."""
+    def test_name_rule(self):
+        bad = ["", ".", "..", "CON", "con", "con.txt", "NUL", "AUX.log", "COM1", "lpt9.dat", "COM\u00b9",
+               "CONIN$", "a:b", "a<b", "a>b", 'a"b', "a|b", "a?b", "a*b", "a/b", "a\\b", "x\x01y",
+               "trailing.", "trailing ", "CON .txt", "x" * 256]
+        good = ["Vendor", "Tool.lnk", "My App", ".config", "..foo", "CONSOLE", "COM10", "LPT0", "nul-free",
+                "x" * 255, "Ünïcødé"]
+        for name in bad:
+            self.assertFalse(safety.valid_name(name), repr(name))
+        for name in good:
+            self.assertTrue(safety.valid_name(name), repr(name))
+        self.assertEqual(safety.leaf("C:\\Apps\\Tool\\"), "Tool")
+        self.assertEqual(safety.leaf("/home/u/Tool"), "Tool")
+        self.assertEqual(safety.leaf("C:\\Apps\\.."), "..")
+
+    def test_records_ending_in_an_invalid_name_are_a_recovery_state(self):
+        """Reproduction: an original ending in a dot segment made Show select the quarantine root."""
+        e = self.make_folder()
+        good = json.loads(self.manifest().read_text())[0]
+        for original in (good["original"] + os.sep + "..", good["original"] + os.sep + ".",
+                         os.path.join(os.path.dirname(good["original"]), "CON"),
+                         os.path.join(os.path.dirname(good["original"]), "trail.")):
+            self.manifest().write_text(json.dumps([dict(good, original=original)]))
+            listing = quarantine.list_items()
+            self.assertEqual((listing["items"], len(listing["damaged"])), ([], 1), original)
+            with self.assertRaises(quarantine.QuarantineDamaged):
+                quarantine.location(e["id"])
+        self.manifest().write_text(json.dumps([good]))                   # control
+        self.assertEqual(quarantine.location(e["id"]), e["stored"])
+
+    def test_show_and_operations_need_the_exact_child_of_the_slot(self):
+        """Defence in depth: even if a slot path were built from a dot segment, nothing resolves to
+        the root or the slot itself."""
+        e = self.make_folder()
+        root = quarantine.user_root()
+        for sneaky in (root / e["id"] / "..", root / e["id"] / ".", root / e["id"]):
+            with mock.patch.object(quarantine, "_slot_path", return_value=sneaky):
+                self.assertFalse(quarantine._in_its_slot(root, quarantine._find(e["id"])[2], sneaky), str(sneaky))
+                rec = quarantine._find(e["id"])[2]
+                self.assertNotIn(quarantine._show_target(root, dict(rec, stored=str(sneaky))),
+                                 (str(sneaky), str(root), str(root / e["id"])))
+                # Even with an identity that matches what the sneaky path resolves to, only the
+                # exact-child rule stands between the operation and the root or slot folder.
+                ident = list(safety.file_identity(str(sneaky), is_dir=True)[:2])
+                with self.assertRaises(PermissionError):
+                    quarantine._checked_stored(root, dict(rec, stored=str(sneaky), ident=ident))
+        self.assertTrue(quarantine._in_its_slot(root, quarantine._find(e["id"])[2], Path(e["stored"])))   # control
+        staging = quarantine._staging(root, e["id"])
+        self.assertTrue(quarantine._in_its_slot(root, {"id": e["id"]}, staging))         # the one legacy path
+        self.assertFalse(quarantine._in_its_slot(root, {"id": e["id"]}, root / (e["id"] + ".purging") / ".."))
+
+    def test_items_with_ambiguous_names_are_never_quarantined(self):
+        if os.name == "nt":
+            self.skipTest("Windows itself won't create these names, so there is nothing to refuse")
+        for name in ("CON", "trail.", "a:b"):
+            item = self.home / "AppData" / "Roaming" / name
+            item.mkdir(parents=True)
+            with self.assertRaises(PermissionError):
+                quarantine.move_in(str(item), "Vendor", "folder")
+            self.assertTrue(item.exists())
+        self.assertEqual(quarantine.list_items()["items"], [])
+        e = self.make_folder()                                           # control
+        self.assertEqual(len(quarantine.list_items()["items"]), 1)
+        quarantine.restore(e["id"])
+
+
 class QuarantineInterruptionTest(QuarantineTestBase):
     """A crash at every mutating step of move-in, put back and delete. On Windows the counted
     steps are the native handle rename and handle delete themselves; elsewhere their stand-ins.

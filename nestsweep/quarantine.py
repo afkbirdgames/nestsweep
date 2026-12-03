@@ -157,8 +157,8 @@ def _record_problem(e) -> str | None:
     for field in ("original", "stored"):
         if not (isinstance(e.get(field), str) and e[field].strip()):
             return f"a record has no {field} location"
-    if not os.path.basename(e["original"].rstrip("\\/")):
-        return "a record's original location has no name"
+    if not safety.valid_name(safety.leaf(e["original"])):
+        return "a record's original location doesn't end in a valid name"
     if e.get("kind") not in KINDS:
         return "a record has an unknown kind"
     ident = e.get("ident")
@@ -229,6 +229,8 @@ def move_in(path: str, program: str, kind: str, size: int = 0, expect=None) -> d
     object. Raises, leaving it in place, if that isn't possible."""
     if safety.is_reparse(path) or safety.is_protected_dir(path) or safety.is_inside_windows(path):
         raise PermissionError("protected location")
+    if not safety.valid_name(safety.leaf(path)):
+        raise PermissionError("its name can't be recorded unambiguously, so it was left in place")
     root = _root_for(path, create=True)
     if not safety.ntfs_volume(str(root)):
         raise OSError("Nestsweep only quarantines items on NTFS drives (where a moved item can be recognised "
@@ -247,7 +249,7 @@ def move_in(path: str, program: str, kind: str, size: int = 0, expect=None) -> d
     entries = _prune(root, _load_area(root))       # read (and refuse if damaged) before anything is created
     slot = root / entry["id"]
     slot.mkdir()
-    stored = slot / os.path.basename(entry["original"].rstrip("\\/"))
+    stored = slot / safety.leaf(entry["original"])
     entry["stored"] = str(stored)
     # Recorded, identity included, before anything moves: whatever happens next, a moved item
     # always has a record that Put back and Delete for good accept.
@@ -303,9 +305,32 @@ def _slot_path(root: Path, e: dict) -> Path | None:
     """Where this record's item must be: built from the root, a valid id and the original name.
     Never the record's own `stored` text. None if the record can't name a slot."""
     eid, original = e.get("id"), str(e.get("original") or "")
-    if not (isinstance(eid, str) and _ID.match(eid)) or not os.path.basename(original.rstrip("\\/")):
+    name = safety.leaf(original)
+    if not (isinstance(eid, str) and _ID.match(eid)) or not safety.valid_name(name):
         return None
-    return root / eid / os.path.basename(original.rstrip("\\/"))
+    return root / eid / name
+
+
+def _exact_child(parent: Path, child: Path) -> bool:
+    """After normalisation, `child` is a direct child of `parent` (nothing like "..", "." or a
+    trailing dot can make it resolve anywhere else)."""
+    p = os.path.normcase(os.path.abspath(parent))
+    c = os.path.normcase(os.path.abspath(child))
+    return os.path.dirname(c) == p and safety.valid_name(os.path.basename(c))
+
+
+def _in_its_slot(root: Path, e: dict, candidate: Path) -> bool:
+    """`candidate` is exactly the item inside this record's numbered slot, or exactly the legacy
+    staging folder for this record, both directly inside the quarantine root."""
+    eid = str(e.get("id") or "")
+    if not _ID.match(eid):
+        return False
+    slot = root / eid
+    if os.path.normcase(os.path.abspath(candidate)) == os.path.normcase(os.path.abspath(_staging(root, eid))):
+        return _exact_child(root, candidate)
+    expected = _slot_path(root, e)
+    return expected is not None and _exact_child(root, slot) and _exact_child(slot, candidate) and \
+        os.path.normcase(os.path.abspath(candidate)) == os.path.normcase(os.path.abspath(expected))
 
 
 def _slot_ok(root: Path, e: dict) -> bool:
@@ -348,8 +373,8 @@ def _show_target(root: Path, e: dict, any_area: bool = False) -> str | None:
             continue
         if candidate.parent == slot and (not slot.is_dir() or safety.is_reparse(str(slot))):
             continue
-        if not _plain_path(str(candidate)):
-            continue                     # a junction or link somewhere on the way, even above the root
+        if not _plain_path(str(candidate)) or not _in_its_slot(root, e, candidate):
+            continue                     # a link on the way, or not exactly this record's own item
         return str(candidate)
     return None
 
@@ -402,7 +427,7 @@ def _find(entry_id: str) -> tuple[Path, list[dict], dict]:
 def _checked_stored(root: Path, e: dict) -> Path:
     """The stored item must sit directly in this record's own slot and be the object moved in."""
     expected = _slot_path(root, e)
-    if expected is None or not _slot_ok(root, e):
+    if expected is None or not _slot_ok(root, e) or not _in_its_slot(root, e, expected):
         raise PermissionError("the quarantine record doesn't match its own slot, so it was left alone")
     slot, stored = expected.parent, expected
     if safety.is_reparse(str(slot)) or safety.is_reparse(str(stored)) or not os.path.lexists(stored):
