@@ -200,14 +200,41 @@ class _Win32:
         flags = self.OPEN_REPARSE_POINT | (self.BACKUP_SEMANTICS if is_dir else 0)
         return self._open(path, self.DELETE | self.FILE_READ_ATTRIBUTES, self.SHARE_READ | self.SHARE_WRITE, flags)
 
-    def rename(self, h, new_path: str) -> None:
-        """Rename the opened object (FileRenameInfo), never replacing anything at the target."""
-        import struct
-        name = new_path.encode("utf-16-le")
-        # FILE_RENAME_INFO (x64): DWORD Flags, 4 bytes padding, HANDLE RootDirectory, DWORD FileNameLength, WCHAR[]
-        data = struct.pack("<I4xQI", 0, 0, len(name)) + name + b"\0\0"
-        buf = ctypes.create_string_buffer(data, len(data))
-        if not self._set(h, 3, buf, len(data)):          # FileRenameInfo = 3
+    def open_target_folder(self, path: str):
+        """The folder something is being moved into, held so it can't be renamed, replaced or
+        removed until the move is done (no delete sharing), opened as itself, not through a
+        junction at the end of the path."""
+        FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_TRAVERSE = 0x2, 0x4, 0x20
+        access = self.FILE_LIST_DIRECTORY | FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY | FILE_TRAVERSE | self.FILE_READ_ATTRIBUTES
+        return self._open(path, access, self.SHARE_READ | self.SHARE_WRITE, self.BACKUP_SEMANTICS | self.OPEN_REPARSE_POINT)
+
+    def dos_path(self, h) -> str:
+        """Where the opened object really is, as a drive-letter path (junctions resolved)."""
+        buf = ctypes.create_unicode_buffer(32768)
+        n = self._final(h, buf, 32768, 0)        # VOLUME_NAME_DOS
+        if not 0 < n < 32768:
+            self._fail()
+        p = buf.value
+        return p[4:] if p.startswith("\\\\?\\") and not p.startswith("\\\\?\\UNC\\") else p
+
+    def rename(self, h, name: str, root=None) -> None:
+        """Rename the opened object to `name` inside the folder opened as `root` (FileRenameInfo),
+        never replacing anything there. The structure is laid out by ctypes, so it is right for
+        32- and 64-bit builds alike."""
+        from ctypes import wintypes as w
+
+        class FILE_RENAME_INFO(ctypes.Structure):
+            _fields_ = [("Flags", w.DWORD), ("RootDirectory", w.HANDLE), ("FileNameLength", w.DWORD),
+                        ("FileName", w.WCHAR * 1)]
+        data = name.encode("utf-16-le")
+        size = FILE_RENAME_INFO.FileName.offset + len(data) + 2
+        buf = ctypes.create_string_buffer(max(size, ctypes.sizeof(FILE_RENAME_INFO)))
+        info = FILE_RENAME_INFO.from_buffer(buf)
+        info.Flags = 0                                   # ReplaceIfExists = FALSE
+        info.RootDirectory = root
+        info.FileNameLength = len(data)
+        ctypes.memmove(ctypes.addressof(buf) + FILE_RENAME_INFO.FileName.offset, data, len(data))
+        if not self._set(h, 3, buf, len(buf)):           # FileRenameInfo = 3
             self._fail()
 
 
@@ -309,29 +336,43 @@ def same_identity(expected, got, is_dir: bool) -> bool:
     return expected[:2] == got[:2] if is_dir else expected == got
 
 
-def move_by_handle(path: str, dest: str, expect=None, is_dir: bool = False) -> None:
-    """Move one item to `dest` (same drive) through a handle to the item itself: it is checked to
-    be a plain file/folder and, with `expect`, the very object that was reviewed, and the rename
-    is done on that same handle, so nothing can be swapped in between the check and the move."""
+def move_by_handle(path: str, dest: str, expect=None, is_dir: bool = False) -> tuple:
+    """Move one item to `dest` (same drive) through handles: the item itself is checked to be a
+    plain file/folder and, with `expect`, the very object that was reviewed; the destination
+    folder is opened and held, checked to really be that folder (no junction or link anywhere on
+    its path), and the rename is done relative to that held folder. Nothing can be swapped in
+    between a check and the move, on either side. Returns the moved object's identity."""
     if os.name != "nt":                   # development and tests off Windows
         if is_reparse(path) or (expect is not None and not same_identity(expect, file_identity(path, is_dir), is_dir)):
             raise ChangedSinceScan(f"{path} changed since it was reviewed, so it was left alone")
+        parent = os.path.dirname(os.path.abspath(dest))
+        if os.path.realpath(parent) != parent:
+            raise ChangedSinceScan(f"{parent} is or leads through a link, so nothing was moved")
         if os.path.lexists(dest):
             raise FileExistsError(dest)
+        got = file_identity(path, is_dir)
         os.rename(path, dest)
-        return
+        return got
     w = _win32()
+    dest = os.path.abspath(dest)
+    parent, name = os.path.dirname(dest), os.path.basename(dest)
     h = w.open_for_move(_win_path(path), is_dir)
     try:
         attrs = w.attributes(h)
         if attrs & FILE_ATTRIBUTE_REPARSE_POINT or bool(attrs & FILE_ATTRIBUTE_DIRECTORY) != is_dir:
             raise ChangedSinceScan(f"{path} is a link or changed type, so it was left alone")
-        if expect is not None and not same_identity(expect, w.identity(h), is_dir):
+        got = tuple(w.identity(h))
+        if expect is not None and not same_identity(expect, got, is_dir):
             raise ChangedSinceScan(f"{path} changed since it was reviewed, so it was left alone")
-        target = os.path.abspath(dest)
-        if re.match(r"^[A-Za-z]:\\", target):
-            target = "\\??\\" + target       # FileRenameInfo takes an NT path for a fully qualified name
-        w.rename(h, target)
+        hd = w.open_target_folder(_win_path(parent))
+        try:
+            if w.attributes(hd) & FILE_ATTRIBUTE_REPARSE_POINT or \
+                    os.path.normcase(w.dos_path(hd)).rstrip("\\") != os.path.normcase(long_path(parent)).rstrip("\\"):
+                raise ChangedSinceScan(f"{parent} is or leads through a link, so nothing was moved")
+            w.rename(h, name, root=hd)
+        finally:
+            w.close(hd)
+        return got
     finally:
         w.close(h)
 
@@ -731,7 +772,8 @@ def secure_machine_root():
         try:
             owner = _acl_facts(str(root))["owner"]
         except Exception:
-            owner = ""
+            # Couldn't read who owns it: don't guess. Moving it aside could hide our own backups.
+            raise PermissionError(f"Couldn't check the permissions of {root}, so Nestsweep won't use it right now.")
         if is_reparse(str(root)) or owner not in ADMIN_SIDS:
             root.rename(root.with_name(f"{root.name}.untrusted-{time.strftime('%Y%m%d-%H%M%S')}"))
         elif not machine_root_trusted():

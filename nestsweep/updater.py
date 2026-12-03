@@ -23,10 +23,13 @@ Replacing the running copy
   Nestsweep.exe.old and the new file takes its place. The update is a recorded transaction
   (update_pending, with a random id) written *before* the swap. The new copy is started with a
   fresh PyInstaller environment, and if it can't be started the swap is undone on the spot. Once
-  the new version has fully started (the UI loaded its data: Api.app_ready) it writes a health
-  acknowledgement naming that transaction; only after that write succeeds is the old copy removed.
-  Until then the old process waits in the background (watch_new_version) and puts the previous
-  version back if no acknowledgement for *its* transaction, from the process it launched, arrives.
+  the new version has fully started and checked its own bundle (Api.app_ready) it writes a health
+  acknowledgement naming the transaction it was started for. The old process waits in the
+  background (watch_new_version); it alone commits the update (removes the old copy) once that
+  acknowledgement arrives from the process it launched, and puts the previous version back if it
+  doesn't. If the old process dies first, the next healthy start of the new version finishes the
+  update after every deadline has passed (reconcile_stale). The single-instance lock is handed
+  directly to the new process, so no other copy can slip in between.
   In-app updates run only without administrator rights, so the old and new copies always share
   the same profile (and the new one is never started across accounts).
 
@@ -355,28 +358,44 @@ def install(info: dict, progress=None, state: State | None = None) -> str:
 
 
 def start_new_version(exe: str, state: State | None = None):
-    """Start the swapped-in copy. If that fails, put the previous version back right away and
-    raise, so the update never ends with nobody watching it."""
+    """Start the swapped-in copy for the pending transaction. If that fails, put the previous
+    version back right away and raise, so the update never ends with nobody watching it."""
     state = state or State()
+    pending = state.get("update_pending") or {}
     try:
-        return relaunch(exe)
+        return relaunch(exe, txn=pending.get("txn"))
     except Exception:
-        pending = state.get("update_pending")
         if pending:
             rollback(pending, None, state, launch=False)
             state.set("update_failed", None)    # reported right now, not again at the next start
         raise
 
 
-def relaunch(exe: str):
+TXN_ENV = "NESTSWEEP_UPDATE_TXN"
+
+
+def relaunch(exe: str, txn: str | None = None):
     """Start `exe` as an independent Nestsweep (fresh PyInstaller environment, so it extracts its
-    own files instead of reusing this process's). Returns the Popen, which the watcher uses."""
+    own files instead of reusing this process's). The single-instance lock is handed straight to
+    the new process (an inherited handle), so no other copy can start in between; with `txn` the
+    new process is also told which update it is the result of. Returns the Popen."""
     from .__main__ import fresh_env
     if common.is_admin():
         raise PermissionError("not restarting across accounts from an elevated copy")
-    common.release_instance_lock()            # the new copy waits for this
+    env = fresh_env()
+    env.pop(TXN_ENV, None)
+    if txn:
+        env[TXN_ENV] = txn
     flags = 0x00000008 | 0x00000200      # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
-    return subprocess.Popen([exe], close_fds=True, creationflags=flags, cwd=os.path.dirname(exe), env=fresh_env())
+    lock = common.instance_lock_handle()
+    kw = {}
+    if lock:
+        os.set_handle_inheritable(lock, True)
+        env[common.LOCK_ENV] = str(lock)
+        kw["startupinfo"] = subprocess.STARTUPINFO(lpAttributeList={"handle_list": [lock]})
+    proc = subprocess.Popen([exe], close_fds=True, creationflags=flags, cwd=os.path.dirname(exe), env=env, **kw)
+    common.release_instance_lock()            # the new process holds its own copy of the lock now
+    return proc
 
 
 # ---------------------------------------------------------------- health check and rollback
@@ -389,34 +408,58 @@ def _same_path(a: str, b: str) -> bool:
     return os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
 
 
-def mark_healthy(state: State | None = None, exe: str | None = None) -> bool:
-    """Called once this copy has fully started (the UI loaded its data and reached Python).
-    Writes the health acknowledgement for the pending update, and only if that write succeeded
-    removes the previous version's .old copy. Returns False when it left things in place."""
+def acknowledge(state: State | None = None, exe: str | None = None) -> bool:
+    """Called by the new copy once it has fully started and checked itself. It writes the health
+    acknowledgement for the transaction it was started for (its NESTSWEEP_UPDATE_TXN), nothing
+    else: committing the update and removing the previous copy is the waiting old process's job,
+    after it has checked the acknowledgement came from the process it launched. A copy opened
+    any other way doesn't acknowledge anything."""
     state = state or State()
     exe = exe or sys.executable
-    if not common.FROZEN and exe == sys.executable:
-        return False
+    txn = os.environ.pop(TXN_ENV, None)
     pending = state.get("update_pending")
-    if pending and not (pending.get("to") == __version__ and _same_path(pending.get("exe", ""), exe)):
-        return False               # some other copy's update is in flight; leave its files alone
-    if pending:
-        ack = {"txn": pending.get("txn"), "version": __version__, "pid": os.getpid(), "ppid": os.getppid(),
-               "time": time.time()}
-        try:
-            tmp = health_file().with_suffix(".tmp")
-            tmp.write_text(json.dumps(ack), encoding="utf-8")
-            os.replace(tmp, health_file())
-        except OSError:
-            return False           # no acknowledgement written: keep the previous copy
-    for leftover in (old_path(Path(exe)), Path(exe).with_name(Path(exe).name + ".failed")):
+    if not (txn and pending and pending.get("txn") == txn and pending.get("to") == __version__
+            and _same_path(pending.get("exe", ""), exe)):
+        return False
+    ack = {"txn": txn, "version": __version__, "pid": os.getpid(), "ppid": os.getppid(), "time": time.time()}
+    try:
+        tmp = health_file().with_suffix(".tmp")
+        tmp.write_text(json.dumps(ack), encoding="utf-8")
+        os.replace(tmp, health_file())
+    except OSError:
+        return False               # no acknowledgement: the old process will roll back
+    return True
+
+
+def commit(pending: dict, state: State | None = None) -> None:
+    """Make the update final: remove the previous copy and the record. Only for a record this code
+    wrote for `pending['exe']`."""
+    state = state or State()
+    cur = Path(pending["exe"])
+    if not _same_path(pending.get("old", ""), str(old_path(cur))):
+        return
+    for leftover in (old_path(cur), cur.with_name(cur.name + ".failed")):
         try:
             if leftover.exists():
                 leftover.unlink()
         except OSError:
             pass
-    if pending:
+    if (state.get("update_pending") or {}).get("txn") == pending.get("txn"):
         state.set("update_pending", None)
+
+
+def reconcile_stale(state: State | None = None, exe: str | None = None, now=time.time) -> bool:
+    """If the old process died before finishing (reboot, killed), its record outlives every
+    deadline it could have acted on. A copy of the new version that has itself fully started and
+    passed its self-check then finishes the update. Returns True if it committed."""
+    state = state or State()
+    exe = exe or sys.executable
+    pending = state.get("update_pending")
+    if not pending or now() - float(pending.get("time", now())) < HEALTH_TIMEOUT + 120:
+        return False               # the watcher may still be deciding
+    if pending.get("to") != __version__ or not _same_path(pending.get("exe", ""), exe):
+        return False
+    commit(pending, state)
     return True
 
 
@@ -443,6 +486,7 @@ def watch_new_version(proc=None, state: State | None = None, timeout: float = HE
     deadline = now() + timeout
     while now() < deadline:
         if _acknowledged(pending, proc):
+            commit(pending, state)          # the watcher alone makes the update final
             return "ok"
         if proc is not None and proc.poll() is not None and not _acknowledged(pending, proc):
             break                 # the new copy exited without ever starting properly

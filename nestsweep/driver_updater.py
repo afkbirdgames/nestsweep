@@ -82,6 +82,7 @@ class Device:
     update: dict | None = None     # matching newer Windows Update driver
     ignored: bool = False
     backups: list[str] = field(default_factory=list)   # backup file names, oldest first
+    present: bool = True       # connected right now (Windows also keeps records of absent devices)
     affected: list[str] = field(default_factory=list)  # every present device the offered update matches
 
 
@@ -119,21 +120,22 @@ def needs_attention(code: int) -> bool:
 
 def scan_devices() -> list[Device]:
     rows = common.powershell_json(r"""
-$err = @{}; $ids = @{}
+$err = @{}; $ids = @{}; $present = @{}
 Get-CimInstance Win32_PnPEntity | ForEach-Object { $err[$_.PNPDeviceID] = $_.ConfigManagerErrorCode; $ids[$_.PNPDeviceID] = @($_.HardwareID) }
+Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue | ForEach-Object { $present[$_.InstanceId] = $true }
 Get-CimInstance Win32_PnPSignedDriver | Where-Object { $_.DeviceName -and $_.InfName } | ForEach-Object {
   [pscustomobject]@{ Id=$_.DeviceID; Name=$_.DeviceName; Class=[string]$_.DeviceClass; Mfr=[string]$_.Manufacturer
     Provider=[string]$_.DriverProviderName; Version=[string]$_.DriverVersion
     Date= if ($_.DriverDate) { $_.DriverDate.ToString('yyyy-MM-dd') } else { '' }
     Inf=[string]$_.InfName; HwId=[string]$_.HardWareID; HwIds=@($ids[$_.DeviceID] | Where-Object { $_ })
-    Err=[int]$err[$_.DeviceID] } }""", timeout=300)
+    Err=[int]$err[$_.DeviceID]; Present=[bool]$present[$_.DeviceID] } }""", timeout=300)
     ignored = set(common.setting_get("du_ignored", []))
     out = []
     for r in rows:
         out.append(Device(r["Id"], r["Name"], r["Class"] or "OTHER", r["Mfr"] or r["Provider"], r["Version"],
                           r["Date"], r["Inf"], _hardware_ids(r), r["Err"] or 0,
                           r["Provider"] == "Microsoft" and not r["Inf"].lower().startswith("oem"),
-                          ignored=r["Id"] in ignored))
+                          ignored=r["Id"] in ignored, present=bool(r.get("Present", True))))
     return out
 
 
@@ -317,21 +319,23 @@ def restore(dev: Device, file_name: str) -> dict:
     path = BACKUP_DIR / file_name
     if not path.is_file() or safety.is_reparse(str(path)):
         raise FileNotFoundError(f"{file_name} is missing from the backup folder.")
+    # The backup and its record must each be administrators-only (not just the folders above them).
+    if not safety.admin_only(str(path)):
+        raise PermissionError("The backup file can be changed by non-administrators, so it won't be installed.")
     digest = _sha256(path)
     side = BACKUP_DIR / (file_name + ".json")
     if side.is_file():
+        if safety.is_reparse(str(side)) or not safety.admin_only(str(side)):
+            raise PermissionError("The backup's record can be changed by non-administrators, so it won't be installed.")
         side_sha = json.loads(side.read_text(encoding="utf-8")).get("sha256")
-    elif safety.admin_only(str(path)):
-        side_sha = info.get("sha256")    # made before 1.0.5: the file itself must be admin-only
     else:
-        raise PermissionError("This backup has no administrator-only record and its own permissions aren't "
-                              "administrator-only, so it won't be installed.")
+        side_sha = info.get("sha256")    # made before 1.0.5: the admin-only file and the journal must agree
     if digest != info.get("sha256") or digest != side_sha:
         raise PermissionError("The backup file has been changed since it was made, so it won't be installed.")
     # Work from a fresh device list, not the scan the dialog was built from: the device must be
     # connected right now, and its current hardware ID is the one used.
     live = scan_devices()
-    target = next((d for d in live if d.id == dev.id), None)
+    target = next((d for d in live if d.id == dev.id and d.present), None)
     if target is None:
         raise FileNotFoundError(f"{dev.name} isn't connected right now, so nothing was restored.")
     if not target.hardware_ids:
@@ -340,6 +344,7 @@ def restore(dev: Device, file_name: str) -> dict:
     # Windows installs onto every present device with this hardware ID. If another device shares
     # it, restoring here would silently change that one too: refuse (Device Manager's per-device
     # "Roll Back Driver" is the safe tool for that case).
+    # Absent devices count too: being cautious costs a refusal, guessing wrong costs a device.
     others = [d for d in live if d.id != dev.id and _hw_match(hwid, d.hardware_ids)]
     if others:
         raise PermissionError(f"{len(others)} other device(s) ({', '.join(d.name for d in others[:3])}) share this "

@@ -80,12 +80,39 @@ _INSTANCE = None
 _INSTANCE_NAME = "Local\\Nestsweep.SingleInstance"
 
 
+LOCK_ENV = "NESTSWEEP_INSTANCE_LOCK"
+
+
+def instance_lock_handle():
+    return _INSTANCE
+
+
+def _adopt_inherited_lock() -> bool:
+    """A copy started by Nestsweep's own updater inherits the lock handle (named in LOCK_ENV)."""
+    global _INSTANCE
+    raw = os.environ.pop(LOCK_ENV, None)
+    if not raw or not raw.isdigit():
+        return False
+    try:
+        from ctypes import wintypes
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        k.GetHandleInformation.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.DWORD)]
+        flags = wintypes.DWORD()
+        if not k.GetHandleInformation(ctypes.c_void_p(int(raw)), ctypes.byref(flags)):
+            return False
+        os.set_handle_inheritable(int(raw), False)
+    except (OSError, AttributeError, ValueError):
+        return False
+    _INSTANCE = int(raw)
+    return True
+
+
 def acquire_instance_lock(wait: float = 20.0) -> bool:
     """Only one Nestsweep runs per session, so two copies can't change the same service, task or
     file, or update the exe, at the same time. Waits up to `wait` seconds (a copy restarting as
     administrator, or after an update, briefly overlaps the old one)."""
     global _INSTANCE
-    if _INSTANCE is not None:
+    if _INSTANCE is not None or _adopt_inherited_lock():
         return True
     k = _kernel32()
     deadline = time.time() + wait

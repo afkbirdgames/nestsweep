@@ -297,10 +297,11 @@ class UpdateSourceTest(unittest.TestCase):
 
     def test_old_copy_is_removed_only_once_the_ui_has_fully_loaded(self):
         src = Path(updater.__file__).with_name("app.py").read_text(encoding="utf-8")
-        self.assertNotIn("mark_healthy", src)
+        self.assertNotIn("acknowledge", src)
         api_src = Path(updater.__file__).with_name("api.py").read_text(encoding="utf-8")
-        self.assertIn("updater.mark_healthy()", api_src.split("def app_ready")[1].split("@_endpoint")[0])
-        self.assertNotIn("mark_healthy", api_src.split("def app_info")[1].split("def app_ready")[0])
+        ready = api_src.split("def app_ready")[1].split("@_endpoint")[0]
+        self.assertLess(ready.index("self_check()"), ready.index("updater.acknowledge()"))
+        self.assertNotIn("acknowledge", api_src.split("def app_info")[1].split("def app_ready")[0])
         js = Path(updater.__file__).with_name("ui").joinpath("app.js").read_text(encoding="utf-8")
         boot = js.split("async function boot()")[1].split("\n  }")[0]
         self.assertLess(boot.index('call("overview")'), boot.index('call("app_ready")'))

@@ -142,7 +142,7 @@ def run_uninstaller(sw: Software, quiet: bool = False, progress=None) -> dict:
     cmd = re.sub(r"(?i)(msiexec(?:\.exe)?\s+)/I\s*(\{)", r"\1/X\2", cmd)
     # Uninstall strings are command lines written by the vendor's installer, so they go through
     # cmd.exe as Windows itself runs them, but via the System32 copy with AutoRun disabled (/d).
-    before = _helpers()
+    before = _helpers()          # None: Windows wouldn't list processes
     # Started suspended and put in a job before it runs, so every process it starts is followed,
     # whatever it's called (then resumed; if it can't be resumed it is stopped, never left frozen).
     proc = subprocess.Popen(f'"{common.sys32("cmd")}" /d /s /c "{cmd}"', creationflags=0x00000004)   # CREATE_SUSPENDED
@@ -152,17 +152,22 @@ def run_uninstaller(sw: Software, quiet: bool = False, progress=None) -> dict:
         _resume(proc)
     if progress:
         progress("waiting_for_installer")
-    proc.wait()
-    # Many uninstallers re-launch themselves from %TEMP% and exit immediately (Au_.exe, Un_A.exe ...).
-    deadline = time.time() + 600
-    while time.time() < deadline and (_helpers() - before or (job and job.active())):
-        time.sleep(1)
-    still = bool(_helpers() - before) or bool(job and job.active())
-    if job is None:
-        # Couldn't follow its child processes: only a known helper name would show one is left,
-        # so give a detached helper a little longer and stay cautious about leftovers.
-        time.sleep(5)
-    return {"code": proc.returncode, "helpers_running": still, "tracked": job is not None}
+    try:
+        proc.wait()
+        # Many uninstallers re-launch themselves from %TEMP% and exit immediately (Au_.exe, Un_A.exe ...).
+        deadline = time.time() + 600
+
+        def busy() -> bool:
+            now = _helpers()
+            return (job is not None and job.active()) or (before is not None and now is not None and bool(now - before))
+        while time.time() < deadline and busy():
+            time.sleep(1)
+        after = _helpers()
+        return {"code": proc.returncode, "helpers_running": busy(), "tracked": job is not None,
+                "helpers_unknown": before is None or after is None}
+    finally:
+        if job is not None:
+            job.close()
 
 
 def _resume(proc) -> None:
@@ -194,11 +199,23 @@ class _Job:
             k.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
             k.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
             h = k.CreateJobObjectW(None, None)
-            if not h or not k.AssignProcessToJobObject(h, wintypes.HANDLE(int(proc._handle))):
+            if not h:
+                return None
+            if not k.AssignProcessToJobObject(h, wintypes.HANDLE(int(proc._handle))):
+                k.CloseHandle.argtypes = [wintypes.HANDLE]
+                k.CloseHandle(h)
                 return None
             return cls(h)
         except (OSError, AttributeError, ValueError):
             return None
+
+    def close(self) -> None:
+        if self.h:
+            import ctypes
+            k = ctypes.WinDLL("kernel32")
+            k.CloseHandle.argtypes = [ctypes.c_void_p]
+            k.CloseHandle(self.h)
+            self.h = None
 
     def active(self) -> bool:
         import ctypes
@@ -218,8 +235,14 @@ class _Job:
 
 
 def outcome(sw: Software, result: dict) -> str | None:
-    """Why leftovers must NOT be offered yet, or None when the program is verifiably gone."""
-    if result.get("helpers_running") or result.get("helpers_unknown"):
+    """Why leftovers must NOT be offered yet, or None when the program is verifiably gone.
+    Leftovers need positive evidence the uninstaller finished: its processes were followed (job
+    object) and Windows could list processes before and after. Work it hands to a Windows service
+    (e.g. MSI) is covered by the registration check below."""
+    if not result.get("tracked", False) or result.get("helpers_unknown"):
+        return (f"Nestsweep couldn't follow {sw.name}'s uninstaller to the end, so its leftovers weren't "
+                "touched. Scan again after it has finished.")
+    if result.get("helpers_running"):
         return f"{sw.name}'s uninstaller is still running, so leftovers weren't checked. Scan again when it's done."
     code = result.get("code")
     if code in RESTART_CODES:
@@ -234,14 +257,12 @@ def outcome(sw: Software, result: dict) -> str | None:
     return None
 
 
-def _helpers() -> set[tuple[str, str]]:
+def _helpers() -> set[tuple[str, str]] | None:
     """Running uninstaller helper processes as (name, pid), so only ones started by this
     uninstall are waited for."""
     cp = common.run(["tasklist", "/fo", "csv", "/nh"])
     if cp.returncode != 0:
-        # Can't list processes: report a placeholder "helper", so the caller waits and then
-        # treats the uninstall as possibly still running instead of finished.
-        return {("tasklist-unavailable", "?")}
+        return None                  # unknown, never "none running"
     out = set()
     for line in cp.stdout.splitlines():
         parts = [x.strip('"') for x in line.split('","')]
@@ -373,12 +394,17 @@ def find_leftovers(sw: Software, others: list[Software] = ()) -> list[Leftover]:
         try:
             for t in common.powershell_json(
                     "Get-ScheduledTask | ForEach-Object { $a=($_.Actions|Select-Object -First 1);"
-                    " [pscustomobject]@{Path=$_.TaskPath;Name=$_.TaskName;Exec=[string]$a.Execute;"
-                    " Act=([string]$a.Execute + '|' + [string]$a.Arguments + '|' + [string]$a.WorkingDirectory)} }"):
+                    " [pscustomobject]@{Path=$_.TaskPath;Name=$_.TaskName;Exec=[string]$a.Execute} }"):
                 if (t["Exec"] and not safety.is_system_task(t["Path"])
                         and safety.is_under(os.path.expandvars(t["Exec"].strip('"')), loc)):
+                    try:
+                        safety.check_task_ref(t["Path"], t["Name"])
+                        digest = common.powershell(_TASK_DIGEST, args={"path": t["Path"], "name": t["Name"]},
+                                                   strict=True).strip()
+                    except Exception:
+                        continue          # can't record its full definition, so it can't be re-checked
                     out.append(Leftover("task", t["Path"] + t["Name"], {"path": t["Path"], "name": t["Name"],
-                                                                        "exec": t["Exec"], "action": t.get("Act", ""),
+                                                                        "exec": t["Exec"], "digest": digest,
                                                                         "loc": loc, "suggested": False}))
         except Exception:
             pass
@@ -397,6 +423,14 @@ def find_leftovers(sw: Software, others: list[Software] = ()) -> list[Leftover]:
                         continue
                     out.append(Leftover("shortcut", lnk, {"suggested": False, "program": sw.name, "ident": ident}))
     return out
+
+
+# The task's whole definition (every action, trigger, account and setting), as a SHA-256 of its
+# exported XML: recorded when it is found and compared right before it is removed.
+_TASK_DIGEST = ("$t = @(Get-ScheduledTask | Where-Object { $_.TaskPath -eq $env:NS_PATH -and $_.TaskName -eq $env:NS_NAME });"
+                " if ($t.Count -ne 1) { throw 'task not found' }; $x = Export-ScheduledTask -InputObject $t[0];"
+                " -join ([Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::Unicode.GetBytes([string]$x))"
+                " | ForEach-Object { $_.ToString('x2') })")
 
 
 def _maybe_shared(loc: str, sw: Software, others: list[Software], tokens: dict) -> bool:
@@ -458,18 +492,18 @@ def remove_leftovers(leftovers: list[Leftover], progress=None) -> dict:
                     raise PermissionError("Windows tasks are never removed")
                 # Export the task's XML first (re-import with schtasks /create /xml); no backup, no delete.
                 dest = _backup_file("leftover_task_" + lo.detail["name"], ".xml")
-                # Still the task that was reviewed: same first program as when it was found.
+                # Still the task that was reviewed: its whole exported definition is unchanged.
                 common.powershell("$t = @(Get-ScheduledTask | Where-Object { $_.TaskPath -eq $env:NS_PATH -and"
                                   " $_.TaskName -eq $env:NS_NAME }); if ($t.Count -ne 1) { throw 'task not found' };"
-                                  " $a = ($t[0].Actions | Select-Object -First 1);"
-                                  " $e = [string]$a.Execute + '|' + [string]$a.Arguments + '|' + [string]$a.WorkingDirectory;"
-                                  " if (-not $env:NS_ACTION -or $e -ne $env:NS_ACTION) { throw 'the task changed since it was reviewed' };"
                                   " $x = Export-ScheduledTask -InputObject $t[0];"
                                   " if (-not $x) { throw 'could not export the task' };"
+                                  " $d = -join ([Security.Cryptography.SHA256]::Create().ComputeHash("
+                                  "[Text.Encoding]::Unicode.GetBytes([string]$x)) | ForEach-Object { $_.ToString('x2') });"
+                                  " if (-not $env:NS_DIGEST -or $d -ne $env:NS_DIGEST) { throw 'the task changed since it was reviewed' };"
                                   " [IO.File]::WriteAllText($env:NS_DEST, $x, [Text.Encoding]::Unicode);"
                                   " $t[0] | Unregister-ScheduledTask -Confirm:$false",
                                   args={"path": lo.detail["path"], "name": lo.detail["name"], "dest": str(dest),
-                                        "action": lo.detail.get("action", "")}, strict=True)
+                                        "digest": lo.detail.get("digest", "")}, strict=True)
             elif lo.kind == "service":
                 v = {k: val for k, (val, _) in common.reg_values(
                     winreg.HKEY_LOCAL_MACHINE, f"SYSTEM\\CurrentControlSet\\Services\\{lo.target}").items()}

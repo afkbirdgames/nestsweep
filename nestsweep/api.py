@@ -35,6 +35,21 @@ class BusyError(RuntimeError):
     pass
 
 
+def self_check() -> None:
+    """Everything a working build must have. Raises with what is missing."""
+    here = Path(__file__).resolve().parent
+    if not custom_clean.load_rules():
+        raise FileNotFoundError("the cleaning rules are missing")
+    for rel in ("ui/index.html", "ui/app.js", "ui/styles.css", "ui/icons.js"):
+        if not (here / rel).is_file():
+            raise FileNotFoundError(f"{rel} is missing from this copy")
+    if common.FROZEN:
+        import sys
+        from .__main__ import bundle_mismatch
+        if bundle_mismatch(getattr(sys, "_MEIPASS", None), __version__):
+            raise RuntimeError("this copy is running on another version's files")
+
+
 def _endpoint(fn):
     @functools.wraps(fn)
     def wrapper(self, *args, **kwargs):
@@ -104,11 +119,14 @@ class Api:
 
     @_endpoint
     def app_ready(self):
-        """The UI has fully started (data loaded, page drawn). Only now does this version count as
-        working: the previous version's kept copy is removed and a waiting old copy stands down."""
+        """The UI has fully started (data loaded, page drawn). This copy checks its own bundle and
+        only then acknowledges a pending update; the waiting old process does the rest. Raises (no
+        acknowledgement, so the update is rolled back) if anything this build needs is missing."""
         if not self._ready:
+            self_check()
             self._ready = True
-            updater.mark_healthy()        # keeps the previous copy if the acknowledgement can't be written
+            updater.acknowledge()         # only for the transaction this process was started for
+            updater.reconcile_stale()     # the old process died before finishing: finish for it
         return True
 
     # ------------------------------------------------------------- self-update and the safety gate
@@ -411,7 +429,15 @@ class Api:
         required update; anything else is a change. Switching off a security, audio, input or
         accessibility helper needs the user's explicit confirmation."""
         item = self._cache["sm"][item_id]
-        undo = bool(on) and startup_manager.disabled_by_nestsweep(item)
+        undo = False
+        if on:
+            # An undo only counts if the entry, read from Windows right now, is still the one
+            # Nestsweep switched off (same command) and is still off.
+            now = startup_manager.live(item)
+            undo = bool(now) and now.command == item.command and not now.enabled and \
+                startup_manager.disabled_by_nestsweep(now)
+            if now is not None:
+                item = self._cache["sm"][item_id] = now
         if not on and startup_manager.needs_care(item) and not confirmed:
             raise PermissionError(f"Switching off {item.name} could turn off protection, sound, input or "
                                   "accessibility. Confirm to continue.")
@@ -490,7 +516,7 @@ class Api:
         for a in d.affected:
             dev = self._cache["du"].get(a)
             name = dev.name if dev else a
-            out.append({"id": a, "name": name, "label": a.rsplit("\\", 1)[-1]})
+            out.append({"id": a, "name": name, "label": a})       # the full instance ID, unambiguous
         names = [o["name"] for o in out]
         for o in out:
             if names.count(o["name"]) == 1:

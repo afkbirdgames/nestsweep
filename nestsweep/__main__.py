@@ -31,10 +31,23 @@ def fresh_env(base=None) -> dict:
     return env
 
 
+def _fatal(text: str) -> None:
+    try:
+        import ctypes
+        ctypes.windll.user32.MessageBoxW(None, text, "Nestsweep", 0x10)
+    except Exception:
+        print(text, file=sys.stderr)
+
+
 def main() -> None:
     from . import __version__
     meipass = getattr(sys, "_MEIPASS", None) if getattr(sys, "frozen", False) else None
-    if bundle_mismatch(meipass, __version__) and not os.environ.get(REEXEC_MARK):
+    if bundle_mismatch(meipass, __version__):
+        if os.environ.get(REEXEC_MARK):
+            # Even a fresh start didn't get this build's own files: stop rather than run mixed code.
+            _fatal("Nestsweep couldn't start cleanly. Close every Nestsweep window, then start it again. "
+                   "If this keeps happening, download Nestsweep again from its GitHub page.")
+            sys.exit(1)
         import subprocess
         env = fresh_env()
         env[REEXEC_MARK] = "1"                  # never loop

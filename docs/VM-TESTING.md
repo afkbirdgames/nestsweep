@@ -94,7 +94,15 @@ Use a test key and a private fork, or temporarily point `REPO` at a test reposit
   `.old` is kept; after 3 minutes the previous version is put back.
 - Make the new exe fail to launch (antivirus block / rename it away right after the swap): the
   previous version is restored immediately and an error is shown.
-- Ship a test build with `rules.ini` missing from the bundle: no acknowledgement, rollback.
+- Ship a test build with `rules.ini` missing from the bundle (and one with an empty rules file):
+  the app reports it didn't start properly, sends no acknowledgement, and the previous version is
+  put back.
+- While the old copy is waiting, double-click Nestsweep.exe yourself: the second copy says
+  "already open" (the lock was handed to the new copy) and acknowledges nothing.
+- Kill the old (watching) process right after the new version starts: `.old` stays; start
+  Nestsweep again more than 5 minutes later and it is removed.
+- Make Windows refuse the uninstaller's job (run Nestsweep inside a job that forbids nesting, e.g.
+  under some remote-management tools): leftovers aren't offered.
 - Elevated (also with another admin's credentials): **Update now** is disabled with "open
   Nestsweep normally"; required-update lock still applies.
 - Start offline with a known required update, reconnect, press **Check again**: the update
@@ -107,8 +115,12 @@ Use a test key and a private fork, or temporarily point `REPO` at a test reposit
 - 200 % display scaling: dialogs and the quarantine list fit and scroll.
 
 ## 9. Release pipeline (NS-11, NS-18, NS-19)
-- Push a test tag in a fork: a draft release is created; push again: the draft is updated;
-  publish, then re-run the workflow: it fails without changing the release.
+- Push a test tag in a fork: a draft release is created. Re-run the workflow for the same tag
+  (draft still unpublished): it fails with "already exists" and uploads nothing. Publish, re-run:
+  same refusal, release unchanged.
+- Publish only once CI is green and `Nestsweep.release.json` is attached; with immutability on,
+  check the published release lists exactly `Nestsweep.exe`, `Nestsweep.exe.sha256` and
+  `Nestsweep.release.json`.
 - `gh attestation verify Nestsweep.exe -R <repo>` succeeds for the CI exe.
 - Settings > Licenses shows every bundled package's license text.
 - Break the PyInstaller step locally with an old `dist\Nestsweep.exe` present: `build.ps1` fails

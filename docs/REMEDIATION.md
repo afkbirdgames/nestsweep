@@ -21,16 +21,16 @@ was right, and they are corrected below. See "Round 2" for the re-audit's findin
 | NS-02 | One elevation grants admin to the whole app | High | **Mitigated**; broker **Deferred** | No per-user/Store uninstall, and no self-update, while elevated; protected winget path; one instance per session |
 | NS-03 | Recommended Cleanup can delete working files | High | **Fixed** | Approved plan, identity re-checked on a handle that shuts out writers; registry fingerprints (NEW-08) |
 | NS-04 | Recycle Bin emptied by bulk selection | High | **Fixed** (bulk path); separate action **Mitigated** (NEW-09) | Separate operation; refuses if count or size changed; wording no longer promises exact contents |
-| NS-05 | Leftover deletion trusts inferred ownership | High | **Fixed** (files, shortcuts); **Mitigated** (registry, services, tasks) | Opt-in; moved through a handle to the reviewed object; tasks compared on program, arguments and folder; quarantine records slot- and identity-bound (NEW-01) |
+| NS-05 | Leftover deletion trusts inferred ownership | High | **Fixed** (files, shortcuts, tasks); **Mitigated** (registry, services) | Only the program's own registered Program Files folder can be pre-ticked (recoverable from quarantine); everything found by name is opt-in; moved through a handle to the reviewed object; tasks compared on their whole exported definition |
 | NS-06 | Sleep/Startup lose recovery state or misreport | High | **Fixed**; SCM APIs **Deferred** | Records before every change (Startup too); unreadable service never "restored"; start verified as running |
 | NS-07 | Driver approval narrower than the WUA package | High | **Mitigated + Restricted**; compatible IDs **Need verification** | Allowlist; exact revision; every instance listed (NEW-06); re-checked after backups |
 | NS-08 | Driver Restore can force onto several devices | High | **Restricted + Mitigated** | Fresh enumeration: target must be connected, no other device sharing its hardware ID |
-| NS-09 | Privileged recovery trusts weak state | High | **Fixed** (round 1 claim was inaccurate) | Per-area trust checks incl. child ACLs; legacy backups need an admin-only file; quarantine checks its own trust; own folder never hidden (NEW-05) |
-| NS-10 | No crash-safe commit or rollback for self-update | High | **Mitigated** | Transaction before swap; rollback on launch failure; acknowledgement bound to transaction and process; old copy kept until it is written (NEW-02, NEW-03) |
+| NS-09 | Privileged recovery trusts weak state | High | **Fixed** (round 1 and 2 claims were inaccurate; see round 3) | Per-area trust checks; every archive and side record used by a restore must itself be admin-only; quarantine checks its own trust; own folder never hidden, unreadable owner refused |
+| NS-10 | No crash-safe commit or rollback for self-update | High | **Mitigated** | Transaction before swap; lock and transaction handed to the new process; only the watcher commits; stale records finished by a healthy restart; rollback on launch failure |
 | NS-11 | CI can replace published binaries | High | **Fixed** in CI (round 1 claim was inaccurate); repo settings needed | Tag builds only ever *create* a draft; no uploads into an existing release (NEW-04) |
 | NS-12 | Mandatory update is UI-only and fails open | Medium | **Fixed** | Backend gate; failed checks retried after a minute; persistent "Check again" (NEW-07) |
 | NS-13 | WinGet installs a different version than reviewed | Medium | **Fixed** (round 1 claim was inaccurate); post-check **Deferred** | Version *and* source required; failed scans and duplicate IDs rejected |
-| NS-14 | Failed/running uninstaller triggers leftover cleanup | Medium | **Fixed** | Uninstaller started suspended inside a job object; waits for every descendant; process-list failure counts as running |
+| NS-14 | Failed/running uninstaller triggers leftover cleanup | Medium | **Fixed** (round 2 claim was inaccurate; see round 3) | Started suspended inside a job object; leftovers only when the job tracked it *and* processes could be listed before and after |
 | NS-15 | Failed operations shown as successful | Medium | **Fixed** | Driver result judged against the requested count; skipped cleanup categories reported |
 | NS-16 | Keyboard/confirmation behavior invites accidents | Medium | **Fixed**; Narrator/DPI **Need verification** | One dialog at a time (NEW-11); undo bound to the entry's current command |
 | NS-17 | v1.0.0 Drivers scan crashes | Medium | **Fixed** (since 1.0.1); outreach needed | — |
@@ -374,3 +374,40 @@ the exact packaged 1.0.4→1.0.5 migration. All are in VM-TESTING.md.
 `DriverRound2Test`, `CleanupRound2Test`, `StartupRound2Test`, `UninstallRound2Test`,
 `WingetRound2Test`, `UpdateUiRound2Test`, plus the stricter signing round trip and
 `test_notices_are_actually_generated_from_the_installed_packages`).
+
+## Round 3: response to the re-audit of `0550485`
+
+Codex was right that round 2 overclaimed NEW-02, NS-09 and NS-14. Every item below was checked
+against the code before it was fixed.
+
+| ID | Re-audit finding | Assessment | Status | Change |
+|---|---|---|---|---|
+| R2-01 | A missing `rules.ini` loads as an empty, successful rule list, so a broken build still acknowledges | **Valid, blocker.** `configparser.read` ignores missing files | **Fixed** | `load_rules` raises for a missing, unreadable or rule-less file; `app_ready` runs `self_check()` (rules, UI files, own `BUILD_VERSION`) before acknowledging; a failed check sends nothing and the update is rolled back |
+| R2-02 | The new copy could remove `.old` before the watcher checked it was the launched process; an independently opened copy could win the lock handoff | **Valid, blocker** | **Fixed** | The new copy only *acknowledges*, and only for the transaction passed in its own environment; the watcher alone commits (removes `.old`, clears the record) after checking the launched PID; the instance lock is an inherited handle passed straight to the new process, so no other copy can start in between; if the watcher dies, a healthy start of the new version finishes only after every deadline (`reconcile_stale`) |
+| R2-03 | Quarantine saved the identity only after the move | **Valid, blocker** | **Fixed** | Identity read from the source and saved with the record *before* the rename; the rename re-checks it on the handle; a failed move removes the record and reports failure; records of moves that never happened are pruned |
+| NEW-01 (rest) | Destination by pathname; purge by pathname | Valid | **Fixed** (destination); **Mitigated** (purge) | The rename is relative to a handle on the destination folder that is held open and checked to have no junction on its path. Purge first moves the checked object, by handle, to a fresh name in its own slot, then deletes that; the slot is the user's own (per-user) or verified admin-only (machine) |
+| R2-04 | Job-assignment and process-list failures cancel out into "finished" | Valid (reproduced logic) | **Fixed** | Process-list failure is `None`, never empty; leftovers need `tracked` and lists before and after |
+| R2-05 | Legacy completed `enable` rows read as unfinished | Valid | **Fixed** | Journal rows carry `v: 2`; rows without it are completed by definition; undo is also re-validated against the live entry (same command, still off) |
+| R2-06 | Signing checks reopened the path; commit not pinned | Valid | **Fixed** | One read into a private copy; digest, PE version, attestation and signing all use that copy; mandatory `--commit` passed to `gh attestation verify --source-digest` |
+| R2-07 | Job handles leaked | Valid | **Fixed** | Closed in `finally` and on assignment failure |
+| Migration | A second mismatch still loaded the UI | Valid | **Fixed** | Second mismatch shows an error and exits; `self_check` also refuses mixed bundles |
+| NEW-05 (rest) | Unreadable owner treated as foreign | Valid | **Fixed** | Refuses instead of moving the folder aside |
+| NEW-06 (rest) | Short instance labels ambiguous | Valid | **Fixed** | Full instance ID |
+| NEW-08 (rest) | Registry compare-then-recursive-delete race | Valid | **Fixed** (to a microsecond window) | Only the approved snapshot's values are deleted, then only keys left empty; a value or subkey added later survives. Remaining: a value added between the final emptiness check and `DeleteKey` |
+| NS-05 (rest) | Multi-action tasks, triggers, account unchecked; "opt-in" wording | Valid | **Fixed** | SHA-256 of the whole exported task XML recorded and compared; wording corrected (the registered install folder can be pre-ticked, by design) |
+| NS-06 (rest) | Briefly running service counted restored | Valid | **Fixed** | Must be running, and still running 3 seconds later |
+| NS-08 (rest) | Absent devices not distinguished | Valid | **Fixed** | `Get-PnpDevice -PresentOnly`; the target must be connected; absent same-ID devices still count as a reason to refuse |
+| NS-09 (rest) | Descendant ACLs; side record ACL | Valid | **Fixed** | The archive and its side record must each be admin-only on every restore |
+| NEW-04 (rest) | Publishing a fresh draft before its uploads finish | Valid; maintainer action | **Mitigated** (procedure) | RELEASING.md: publish only when CI is green and all three assets are listed; clients ignore a release without a signed manifest anyway |
+| NS-18 | Notice test fails without PyInstaller | Valid | **Fixed** | Skips unless both bundled packages and PyInstaller are installed (CI has both) |
+
+**Still open, by design:** the session-scoped instance lock; the NS-10 two-rename window; the NS-08
+gap between enumeration and the forced install; WUA compatible-ID scope; the registry `DeleteKey`
+window; Narrator/DPI; the packaged 1.0.4→1.0.5 migration; key provisioning and repository
+settings. All are in VM-TESTING.md or RELEASING.md.
+
+**Tests added in round 3:** `tests/test_updater.py` (acknowledge-only, foreign copies, watcher
+commit, stale reconciliation, lock/transaction handoff, fail-closed second mismatch) and
+`tests/test_remediation.py` (`RulesHealthTest`, `QuarantineRound3Test`, `Round3MiscTest`, live
+undo, legacy rows, untracked uninstalls, per-file restore ACLs, snapshot-only registry delete,
+staged signing with a pinned commit).

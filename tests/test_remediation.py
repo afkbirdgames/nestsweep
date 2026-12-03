@@ -234,11 +234,25 @@ class PolicyGateTest(unittest.TestCase):
         a = self.api({"required": True})
         item = sm.StartupItem("i", "startup_app", "Tool", "t.exe", "", "", False)
         a._cache["sm"] = {"i": item}
-        with mock.patch.object(common, "FROZEN", True), mock.patch.object(sm, "set_enabled"):
+        live = sm.StartupItem("i", "startup_app", "Tool", "t.exe", "", "", False)
+        with mock.patch.object(common, "FROZEN", True), mock.patch.object(sm, "set_enabled"), \
+                mock.patch.object(sm, "live", return_value=live):
             with mock.patch.object(sm, "disabled_by_nestsweep", return_value=False):
                 self.assertEqual(a.sm_set_enabled("i", True)["kind"], "UpdateRequired")
             with mock.patch.object(sm, "disabled_by_nestsweep", return_value=True):
                 self.assertTrue(a.sm_set_enabled("i", True)["ok"])
+
+    def test_undo_is_checked_against_the_live_entry(self):
+        # NS-12/NS-16: the cached scan isn't enough; the entry read now must still match and be off.
+        a = self.api({"required": True})
+        a._cache["sm"] = {"i": sm.StartupItem("i", "startup_app", "Tool", "t.exe", "", "", False)}
+        for now in (None, sm.StartupItem("i", "startup_app", "Tool", "other.exe", "", "", False),
+                    sm.StartupItem("i", "startup_app", "Tool", "t.exe", "", "", True)):
+            with mock.patch.object(common, "FROZEN", True), mock.patch.object(sm, "set_enabled") as se, \
+                    mock.patch.object(sm, "live", return_value=now), \
+                    mock.patch.object(sm, "disabled_by_nestsweep", return_value=True):
+                self.assertEqual(a.sm_set_enabled("i", True)["kind"], "UpdateRequired", now)
+            se.assert_not_called()
 
     def test_first_change_waits_for_the_update_check(self):
         a = api.Api()
@@ -283,14 +297,15 @@ class UninstallerTest(unittest.TestCase):
             ps.assert_not_called()
 
     def test_leftovers_need_success_and_verified_removal(self):
-        cases = [({"code": 0, "helpers_running": True}, "absent"), ({"code": 3010, "helpers_running": False}, "absent"),
-                 ({"code": 1, "helpers_running": False}, "absent"), ({"code": 0, "helpers_running": False}, "present"),
-                 ({"code": 0, "helpers_running": False}, "unknown")]
+        ok = {"tracked": True, "helpers_unknown": False}
+        cases = [({"code": 0, "helpers_running": True, **ok}, "absent"), ({"code": 3010, "helpers_running": False, **ok}, "absent"),
+                 ({"code": 1, "helpers_running": False, **ok}, "absent"), ({"code": 0, "helpers_running": False, **ok}, "present"),
+                 ({"code": 0, "helpers_running": False, **ok}, "unknown")]
         for result, state in cases:
             with mock.patch.object(un, "registration_state", return_value=state):
                 self.assertIsNotNone(un.outcome(self.SW, result), (result, state))
         with mock.patch.object(un, "registration_state", return_value="absent"):
-            self.assertIsNone(un.outcome(self.SW, {"code": 0, "helpers_running": False}))
+            self.assertIsNone(un.outcome(self.SW, {"code": 0, "helpers_running": False, **ok}))
 
     def test_unreadable_registration_is_not_taken_as_removed(self):
         with mock.patch.object(un.winreg, "OpenKey", side_effect=PermissionError(5, "denied")):
@@ -580,19 +595,35 @@ class DriverRestoreTest(unittest.TestCase):
             self.addCleanup(p.stop)
 
     def test_restore_refuses_without_trusted_permissions(self):
-        with mock.patch.object(safety, "machine_root_trusted", return_value=False), self.assertRaises(PermissionError):
+        with mock.patch.object(safety, "driver_area_trusted", return_value=False), self.assertRaises(PermissionError):
             du.restore(dev("1"), "b.zip")
 
     def test_restore_refuses_when_another_device_shares_the_hardware_id(self):
         a, b = dev("1"), dev("2")
         b.hardware_ids = [a.hardware_ids[0]]
-        with mock.patch.object(safety, "machine_root_trusted", return_value=True), \
-                mock.patch.object(du, "scan_devices", return_value=[a, b]), self.assertRaises(PermissionError):
+        (self.dir / "b.zip.json").write_text(json.dumps({"sha256": self.info["sha256"]}))
+        with mock.patch.object(safety, "driver_area_trusted", return_value=True), \
+                mock.patch.object(safety, "admin_only", return_value=True), \
+                mock.patch.object(du, "scan_devices", return_value=[a, b]), \
+                self.assertRaisesRegex(PermissionError, "share this"):
             du.restore(a, "b.zip")
 
     def test_restore_refuses_a_digest_mismatch_with_the_admin_side_record(self):
         (self.dir / "b.zip.json").write_text(json.dumps({"sha256": "0" * 64}))
-        with mock.patch.object(safety, "machine_root_trusted", return_value=True), self.assertRaises(PermissionError):
+        with mock.patch.object(safety, "driver_area_trusted", return_value=True), \
+                mock.patch.object(safety, "admin_only", return_value=True), \
+                mock.patch.object(du, "scan_devices", return_value=[dev("1")]), \
+                self.assertRaisesRegex(PermissionError, "changed since it was made"):
+            du.restore(dev("1"), "b.zip")
+
+    def test_restore_refuses_backup_files_others_can_change(self):
+        # NS-09: the archive and its record are checked themselves, not just their folders.
+        (self.dir / "b.zip.json").write_text(json.dumps({"sha256": self.info["sha256"]}))
+        weak = {str(self.zip): True, str(self.dir / "b.zip.json"): False}
+        with mock.patch.object(safety, "driver_area_trusted", return_value=True), \
+                mock.patch.object(safety, "admin_only", side_effect=lambda p: weak.get(p, True)), \
+                mock.patch.object(du, "scan_devices", return_value=[dev("1")]), \
+                self.assertRaisesRegex(PermissionError, "record can be changed"):
             du.restore(dev("1"), "b.zip")
 
     def test_restore_needs_an_explicit_choice(self):
@@ -649,6 +680,7 @@ class ReleasePipelineTest(unittest.TestCase):
         try:
             import importlib.metadata as md
             md.distribution("pywebview")
+            md.distribution("pyinstaller")
         except Exception:
             self.skipTest("bundled packages aren't installed here (CI installs them)")
         from tools import gen_notices
@@ -692,19 +724,30 @@ class ReleasePipelineTest(unittest.TestCase):
         exe.write_bytes(b"MZ" + os.urandom(1_500_000))
         keys = {updater.key_id(raw): base64.b64encode(raw).decode()}
         sha = __import__("hashlib").sha256(exe.read_bytes()).hexdigest()
-        sign = ["sign", "--exe", str(exe), "--version", "1.0.5", "--key", str(key), "--expect-sha256", sha]
+        commit = "a" * 40
+        sign = ["sign", "--exe", str(exe), "--version", "1.0.5", "--key", str(key), "--commit", commit,
+                "--expect-sha256", sha]
+        checked = []
+
+        def attest(path, version, c):
+            checked.append((Path(path), Path(path).read_bytes(), c))
+            return True, ""
         with mock.patch.object(updater, "PUBLIC_KEYS", keys), \
                 mock.patch.object(release_sign.getpass, "getpass", return_value="correct horse battery") as pw, \
                 mock.patch.object(release_sign, "exe_version", return_value="1.0.5"), \
-                mock.patch.object(release_sign, "attestation_ok", return_value=(True, "")):
+                mock.patch.object(release_sign, "attestation_ok", side_effect=attest):
             self.assertEqual(release_sign.main(sign), 0)
+            # R2-06: attestation ran on a private copy of exactly the signed bytes, pinned to the commit
+            self.assertNotEqual(checked[0][0], exe)
+            self.assertEqual((checked[0][1], checked[0][2]), (exe.read_bytes(), commit))
+            self.assertEqual(release_sign.main(sign[:-4] + ["--commit", "v1.0.5"] + sign[-2:]), 1)
             self.assertEqual(release_sign.main(["verify", "--manifest", str(tmp / updater.MANIFEST_ASSET), "--exe", str(exe)]), 0)
             # NEW-10: every provenance check fails closed, before the key's passphrase is even asked
             pw.reset_mock()
             self.assertEqual(release_sign.main(sign[:-1] + ["0" * 64]), 1)
             with mock.patch.object(release_sign, "exe_version", return_value="1.0.4"):
                 self.assertEqual(release_sign.main(sign), 1)
-            with mock.patch.object(release_sign, "attestation_ok", return_value=(False, "no attestation")):
+            with mock.patch.object(release_sign, "attestation_ok", return_value=(False, "wrong commit")):
                 self.assertEqual(release_sign.main(sign), 1)
             pw.assert_not_called()
             with self.assertRaises(SystemExit):
@@ -868,10 +911,13 @@ class DriverRound2Test(unittest.TestCase):
         with mock.patch.object(du, "BACKUP_DIR", d), mock.patch.object(common, "is_admin", return_value=True), \
                 mock.patch.object(du, "_known_backups", return_value={"b.zip": info}), \
                 mock.patch.object(safety, "driver_area_trusted", return_value=True), \
-                mock.patch.object(du, "scan_devices", return_value=[dev("2")]), \
-                mock.patch.object(du, "_force_install", side_effect=AssertionError("installed")), \
-                self.assertRaises(FileNotFoundError):
-            du.restore(dev("1"), "b.zip")
+                mock.patch.object(safety, "admin_only", return_value=True), \
+                mock.patch.object(du, "_force_install", side_effect=AssertionError("installed")):
+            absent = dev("1")
+            absent.present = False
+            for live in ([dev("2")], [absent]):              # not listed, or listed but not connected
+                with mock.patch.object(du, "scan_devices", return_value=live), self.assertRaises(FileNotFoundError):
+                    du.restore(dev("1"), "b.zip")
 
     def test_old_backup_without_admin_record_needs_admin_only_file(self):
         d = Path(tempfile.mkdtemp())
@@ -901,6 +947,30 @@ class CleanupRound2Test(unittest.TestCase):
             stats = cc.clean([f])
         rm.assert_not_called()
         self.assertEqual(stats["changed"], 1)
+
+    def test_only_the_approved_snapshot_is_deleted(self):
+        """NEW-08 (round 3): something added after the final check survives."""
+        tree = {"K": {"vals": {"a": 1}, "subs": ["S"]}, "K\\S": {"vals": {"b": 2, "late": 3}, "subs": []}}
+        deleted_vals, deleted_keys = [], []
+
+        class Key:
+            def __init__(self, path):
+                self.path = path
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                pass
+        with mock.patch.object(cc.winreg, "OpenKey", side_effect=lambda root, path, *a: Key(path)), \
+                mock.patch.object(cc.winreg, "DeleteValue", side_effect=lambda k, n: (deleted_vals.append((k.path, n)),
+                                                                                    tree[k.path]["vals"].pop(n))), \
+                mock.patch.object(cc.winreg, "DeleteKey", side_effect=lambda root, path: deleted_keys.append(path)), \
+                mock.patch.object(common, "reg_values", side_effect=lambda root, path: tree[path]["vals"]), \
+                mock.patch.object(common, "reg_subkeys", side_effect=lambda root, path: tree[path]["subs"]):
+            cc._delete_snapshot(0, "K", [("S", ["b"]), ("", ["a"])])     # "late" wasn't approved
+        self.assertEqual(deleted_vals, [("K\\S", "b"), ("K", "a")])
+        self.assertEqual(deleted_keys, [])                                # S still holds "late", so K keeps S
 
     def test_fingerprint_covers_values_and_subkeys(self):
         tree = {"K": ({"a": (1, 4)}, ["S"]), "K\\S": ({"b": ("x", 1)}, [])}
@@ -952,9 +1022,15 @@ class StartupRound2Test(unittest.TestCase):
 
     def test_a_failed_undo_can_be_retried(self):
         was = {"name": "Tool", "command": "tool.exe", "detail": {"kind": "reg"}}
-        with self.rows(("enable", was), ("disable", was)):                    # newest first; enable never finished
+        with self.rows(("enable", dict(was, v=2)), ("disable", was)):         # newest first; enable never finished
             self.assertTrue(sm.disabled_by_nestsweep(self.item()))
-        with self.rows(("enable", dict(was, done=True)), ("disable", was)):
+        with self.rows(("enable", dict(was, v=2, done=True)), ("disable", was)):
+            self.assertFalse(sm.disabled_by_nestsweep(self.item()))
+
+    def test_legacy_enable_rows_count_as_finished(self):
+        # R2-05: rows from before 1.0.5 were written only after a successful change.
+        was = {"name": "Tool", "command": "tool.exe", "detail": {"kind": "reg"}}
+        with self.rows(("enable", was), ("disable", was)):
             self.assertFalse(sm.disabled_by_nestsweep(self.item()))
 
     def test_unreadable_service_is_not_counted_restored(self):
@@ -976,9 +1052,23 @@ class StartupRound2Test(unittest.TestCase):
 
 
 class UninstallRound2Test(unittest.TestCase):
-    def test_unlistable_processes_count_as_still_running(self):
+    def test_unlistable_processes_are_unknown_not_empty(self):
         with mock.patch.object(common, "run", return_value=mock.Mock(returncode=1, stdout="")):
-            self.assertTrue(un._helpers())
+            self.assertIsNone(un._helpers())
+
+    def test_untracked_or_unlistable_uninstall_never_leads_to_leftovers(self):
+        # R2-04: both sides failing can't cancel out into "finished".
+        with mock.patch.object(un, "registration_state", return_value="absent"):
+            for result in ({"code": 0, "helpers_running": False, "tracked": False, "helpers_unknown": False},
+                           {"code": 0, "helpers_running": False, "tracked": True, "helpers_unknown": True},
+                           {"code": 0, "helpers_running": False}):
+                self.assertIsNotNone(un.outcome(UninstallerTest.SW, result), result)
+
+    def test_job_handles_are_closed(self):
+        src = Path(un.__file__).read_text(encoding="utf-8")
+        run = src.split("def run_uninstaller")[1].split("def outcome")[0]
+        self.assertIn("job.close()", run.split("finally:")[-1])
+        self.assertIn("k.CloseHandle(h)", src.split("def track")[1].split("def ")[0])
 
     def test_uninstaller_children_are_tracked_from_the_start(self):
         src = Path(un.__file__).read_text(encoding="utf-8").split("def run_uninstaller")[1].split("def outcome")[0]
@@ -1040,6 +1130,149 @@ class UpdateUiRound2Test(unittest.TestCase):
 
     def test_no_update_attempt_while_elevated(self):
         self.assertIn("S.info.admin ? \" Open Nestsweep normally", JS)
+
+
+# ---------------------------------------------------------------- round 3 (re-audit R2-01..R2-07)
+
+class RulesHealthTest(unittest.TestCase):
+    def test_missing_or_empty_rules_are_an_error(self):
+        """R2-01: an empty list must never look like a working Cleanup page."""
+        tmp = Path(tempfile.mkdtemp())
+        with self.assertRaises(FileNotFoundError):
+            cc.load_rules(tmp / "missing.ini")
+        (tmp / "empty.ini").write_text("[Rule Vars]\nX=y\n")
+        with self.assertRaises(ValueError):
+            cc.load_rules(tmp / "empty.ini")
+
+    def test_a_build_missing_its_rules_never_acknowledges(self):
+        a = api.Api()
+        with mock.patch.object(cc, "RULES_FILE", Path(tempfile.mkdtemp()) / "rules.ini"), \
+                mock.patch.object(updater, "acknowledge") as ack, mock.patch.object(updater, "reconcile_stale") as rec:
+            r = a.app_ready()
+            self.assertFalse(r["ok"])
+            self.assertFalse(a.cc_rules()["ok"])
+        ack.assert_not_called()
+        rec.assert_not_called()
+
+    def test_healthy_build_acknowledges(self):
+        a = api.Api()
+        with mock.patch.object(updater, "acknowledge") as ack, mock.patch.object(updater, "reconcile_stale"):
+            self.assertTrue(a.app_ready()["ok"])
+        ack.assert_called_once()
+
+
+class QuarantineRound3Test(unittest.TestCase):
+    """R2-03 and NEW-01 (round 3): the record, with identity, exists before anything moves."""
+    def setUp(self):
+        self.home = Path(tempfile.mkdtemp())
+        self.app = self.home / "AppData" / "Local" / "Nestsweep"
+        self.app.mkdir(parents=True)
+        for p in (mock.patch.dict(os.environ, {"USERPROFILE": str(self.home)}), mock.patch.object(common, "APP_DIR", self.app),
+                  mock.patch.object(common, "journal_add")):
+            p.start()
+            self.addCleanup(p.stop)
+        self.item = self.home / "AppData" / "Roaming" / "Tool"
+        self.item.mkdir(parents=True)
+
+    def test_identity_is_recorded_before_the_move(self):
+        seen = {}
+        real = safety.move_by_handle
+
+        def spy(path, dest, expect=None, is_dir=False):
+            seen["records"] = json.loads((quarantine.user_root() / quarantine.MANIFEST).read_text())
+            return real(path, dest, expect, is_dir)
+        with mock.patch.object(safety, "move_by_handle", spy):
+            e = quarantine.move_in(str(self.item), "Tool", "folder")
+        self.assertEqual(seen["records"][0]["ident"], e["ident"])
+        self.assertTrue(e["ident"])
+        quarantine.restore(e["id"])                       # usable straight away
+        self.assertTrue(self.item.exists())
+
+    def test_failed_move_leaves_no_record_and_reports_failure(self):
+        with mock.patch.object(safety, "move_by_handle", side_effect=OSError("in use")), self.assertRaises(OSError):
+            quarantine.move_in(str(self.item), "Tool", "folder")
+        self.assertEqual(json.loads((quarantine.user_root() / quarantine.MANIFEST).read_text()), [])
+        self.assertTrue(self.item.exists())
+
+    def test_records_of_moves_that_never_happened_are_pruned(self):
+        root = quarantine.user_root()
+        root.mkdir(parents=True)
+        (root / "0123456789ab").mkdir()
+        (root / quarantine.MANIFEST).write_text(json.dumps([{"id": "0123456789ab", "stored": str(root / "0123456789ab" / "X")}]))
+        quarantine.move_in(str(self.item), "Tool", "folder")
+        ids = [x["id"] for x in json.loads((root / quarantine.MANIFEST).read_text())]
+        self.assertNotIn("0123456789ab", ids)
+        self.assertFalse((root / "0123456789ab").exists())
+
+    def test_destination_through_a_link_is_refused(self):
+        real = Path(tempfile.mkdtemp())
+        link = self.home / "linked"
+        try:
+            os.symlink(real, link, target_is_directory=True)
+        except (OSError, NotImplementedError):
+            self.skipTest("can't create a link here")
+        f = self.home / "a.txt"
+        f.write_text("x")
+        with self.assertRaises(safety.ChangedSinceScan):
+            safety.move_by_handle(str(f), str(link / "a.txt"))
+        self.assertEqual(list(real.iterdir()), [])
+
+    def test_purge_goes_through_the_checked_object(self):
+        e = quarantine.move_in(str(self.item), "Tool", "folder")
+        with mock.patch.object(safety, "move_by_handle", wraps=safety.move_by_handle) as mv:
+            quarantine.purge(e["id"])
+        self.assertEqual(mv.call_args.kwargs["expect"], e["ident"])
+        self.assertFalse(Path(e["stored"]).exists())
+
+
+class Round3MiscTest(unittest.TestCase):
+    def test_unreadable_owner_never_moves_our_folder_aside(self):
+        """NEW-05 (round 3)"""
+        pd = Path(tempfile.mkdtemp())
+        (pd / "Nestsweep" / "DriverBackups").mkdir(parents=True)
+        with mock.patch.dict(os.environ, {"ProgramData": str(pd)}), mock.patch.object(common, "is_admin", return_value=True), \
+                mock.patch.object(safety, "_acl_facts", side_effect=RuntimeError("access denied")), \
+                self.assertRaises(PermissionError):
+            safety.secure_machine_root()
+        self.assertEqual([p.name for p in pd.iterdir()], ["Nestsweep"])
+
+    def test_service_that_runs_briefly_then_exits_is_not_restored(self):
+        """NS-06 (round 3)"""
+        e = po.Entry("service:A", "service", "A", "x", {"start": 2})
+        with mock.patch.object(common, "reg_key_state", return_value="present"), \
+                mock.patch.object(common, "reg_values", return_value={"Start": (4, 4)}), \
+                mock.patch.object(safety, "is_critical_service", return_value=False), \
+                mock.patch.object(po.winreg, "OpenKey", mock.MagicMock()), mock.patch.object(po.winreg, "SetValueEx"), \
+                mock.patch.object(po, "_service_start", return_value=2), \
+                mock.patch.object(common, "run", return_value=mock.Mock(returncode=0)), \
+                mock.patch.object(po, "_service_running", side_effect=[True, False]), mock.patch.object(po, "_sleep"), \
+                self.assertRaisesRegex(RuntimeError, "stopped again"):
+            po._restore_entry(e, {"origStartType": 2, "origRunning": True})
+
+    def test_whole_task_definition_is_compared(self):
+        """NS-05 (round 3): extra actions, triggers or account changes are caught, not just the program."""
+        src = Path(un.__file__).read_text(encoding="utf-8")
+        removal = src.split('if lo.kind == "task":')[1].split('elif lo.kind == "service":')[0]
+        self.assertIn("Export-ScheduledTask", removal.split("NS_DIGEST")[0])
+        self.assertIn('"digest": lo.detail.get("digest", "")', removal)
+        self.assertIn("_TASK_DIGEST", src.split("def find_leftovers")[1])
+
+    def test_rename_structure_is_laid_out_by_ctypes(self):
+        src = Path(safety.__file__).read_text(encoding="utf-8")
+        self.assertIn("class FILE_RENAME_INFO(ctypes.Structure)", src)
+        self.assertNotIn('struct.pack("<I4xQI"', src)
+
+    def test_instance_labels_are_unambiguous(self):
+        a, b = dev("1"), dev("2")
+        b.name = a.name
+        a.affected = [a.id, b.id]
+        x = api.Api()
+        x._cache["du"] = {a.id: a, b.id: b}
+        self.assertEqual([g["label"] for g in x._affected_json(a)], [a.id, b.id])
+
+    def test_rerunning_a_tag_build_refuses_instead_of_updating(self):
+        vm = (ROOT / "docs" / "VM-TESTING.md").read_text(encoding="utf-8")
+        self.assertNotIn("push again: the draft is updated", vm)
 
 
 if __name__ == "__main__":

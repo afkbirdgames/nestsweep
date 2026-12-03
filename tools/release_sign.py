@@ -7,13 +7,16 @@ GitHub, CI or this repository.
       key folder up somewhere offline: losing it means existing installs can't verify updates.
 
   python tools/release_sign.py sign --exe Nestsweep.exe --version 1.0.5 --expect-sha256 <CI digest>
+                                    --commit <git rev-parse v1.0.5^{commit}>
                                     [--min-safe 1.0.5] [--notes-file notes.txt]
-      Writes Nestsweep.release.json next to the exe: the signed manifest the app checks. Before the
-      key is even opened it requires, and refuses on any mismatch:
-        * the exe's SHA-256 equals --expect-sha256 (the digest the CI run printed),
-        * the exe's own version resource says --version,
-        * GitHub's build-provenance attestation for this exact file was made by this repository's
-          build.yml, for tag v<version>, on a GitHub-hosted runner (needs the GitHub CLI, `gh`).
+      Writes Nestsweep.release.json next to the exe: the signed manifest the app checks. The exe is
+      read once into a private copy, and every check below runs on that one copy, which is also
+      what gets signed. Before the key is even opened it requires, and refuses on any mismatch:
+        * the copy's SHA-256 equals --expect-sha256 (the digest the CI run printed),
+        * its own version resource says --version,
+        * GitHub's build-provenance attestation for exactly these bytes was made by this
+          repository's build.yml, for tag v<version>, from commit --commit, on a GitHub-hosted
+          runner (needs the GitHub CLI, `gh`).
       By default the release is a mandatory safety update (--min-safe = --version). For an optional
       release pass the previous minimum, e.g. --min-safe 1.0.5 for a 1.0.6 that isn't safety-critical.
 
@@ -106,11 +109,13 @@ def exe_version(path: Path) -> str:
     return ""
 
 
-def attestation_ok(exe: Path, version: str) -> tuple[bool, str]:
-    """GitHub's provenance attestation: this file, built by build.yml in this repo for this tag."""
+def attestation_ok(exe: Path, version: str, commit: str) -> tuple[bool, str]:
+    """GitHub's provenance attestation: this file, built by build.yml in this repo, for this tag,
+    from this exact commit."""
     identity = f"https://github.com/{REPO}/.github/workflows/build.yml@refs/tags/v{version}"
     cmd = ["gh", "attestation", "verify", str(exe), "--repo", REPO, "--cert-identity", identity,
-           "--source-ref", f"refs/tags/v{version}", "--deny-self-hosted-runners", "--format", "json"]
+           "--source-ref", f"refs/tags/v{version}", "--source-digest", commit,
+           "--deny-self-hosted-runners", "--format", "json"]
     try:
         cp = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
     except (OSError, subprocess.TimeoutExpired) as e:
@@ -122,8 +127,28 @@ def sign(args) -> int:
     sys.path.insert(0, str(ROOT))
     from nestsweep import updater
     exe = Path(args.exe)
+    commit = (args.commit or "").strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{40}", commit):
+        print("--commit must be the full commit the tag points to (git rev-parse v<version>^{commit}).", file=sys.stderr)
+        return 1
+    # One read. Everything below checks, and signs, this private copy, never the original path.
+    import tempfile
+    stage_dir = Path(tempfile.mkdtemp(prefix="nestsweep-sign-"))
+    staged = stage_dir / "Nestsweep.exe"
     data = exe.read_bytes()
-    if data[:2] != b"MZ":
+    staged.write_bytes(data)
+    try:
+        return _sign_staged(args, exe, staged, data, commit, updater)
+    finally:
+        try:
+            staged.unlink()
+            stage_dir.rmdir()
+        except OSError:
+            pass
+
+
+def _sign_staged(args, exe: Path, staged: Path, data: bytes, commit: str, updater) -> int:
+    if data[:2] != b"MZ" or staged.read_bytes() != data:
         print("That isn't a Windows exe.", file=sys.stderr)
         return 1
     sha = hashlib.sha256(data).hexdigest()
@@ -134,11 +159,11 @@ def sign(args) -> int:
         print(f"The exe's SHA-256 is {sha}, not the one CI reported. Not signing.", file=sys.stderr)
         return 1
     version = _v(args.version)
-    embedded = exe_version(exe)
+    embedded = exe_version(staged)
     if embedded != version:
         print(f"The exe says it is version {embedded or '(none)'}, not {version}. Not signing.", file=sys.stderr)
         return 1
-    ok, why = attestation_ok(exe, version)
+    ok, why = attestation_ok(staged, version, commit)
     if not ok:
         print(f"GitHub's build attestation for this exe doesn't check out for v{version}: {why}\nNot signing.",
               file=sys.stderr)
@@ -189,6 +214,7 @@ def main(argv=None) -> int:
     s.add_argument("--min-safe")
     s.add_argument("--notes-file")
     s.add_argument("--expect-sha256", required=True)
+    s.add_argument("--commit", required=True)
     s.add_argument("--key")
     v = sub.add_parser("verify")
     v.add_argument("--manifest", required=True)

@@ -248,7 +248,10 @@ def disabled_by_nestsweep(item: StartupItem) -> bool:
                          (item.id,)).fetchall()
     # The latest switch-off counts even if it didn't finish (it may have changed the entry); a
     # switch-on that didn't finish is ignored, so a failed undo can be retried.
-    r = next((x for x in rows if x["action"] != "enable" or json.loads(x["data"]).get("done")), None)
+    def finished_or_disable(x) -> bool:
+        d = json.loads(x["data"])
+        return x["action"] != "enable" or d.get("done") or int(d.get("v", 1)) < 2
+    r = next((x for x in rows if finished_or_disable(x)), None)
     if not r or r["action"] != "disable":
         return False
     # Still the same entry that was switched off: same name, same command, same kind of entry.
@@ -257,6 +260,16 @@ def disabled_by_nestsweep(item: StartupItem) -> bool:
     if d.get("kind") == "service":
         same = same and bool(common.journal_open("startup_manager", "svc:" + d["service"]))
     return same
+
+
+def live(item: StartupItem) -> StartupItem | None:
+    """The same entry read from Windows right now (a fresh scan of its kind), or None if gone."""
+    kind = (item.detail or {}).get("kind")
+    detector = {"reg": _startup_apps, "file": _startup_apps, "task": _scheduled_tasks, "service": _services,
+                "verb": _context_menu, "shellex": _context_menu}.get(kind)
+    if detector is None:
+        return None
+    return next((i for i in detector() if i.id == item.id), None)
 
 
 def needs_care(item: StartupItem) -> bool:
@@ -287,7 +300,9 @@ def set_enabled(item: StartupItem, enable: bool) -> None:
     undo knowing it made it), and again afterwards as "done"."""
     d = item.detail or {}
     kind = d.get("kind")
-    row = common.journal_add("startup_manager", item.id, "enable" if enable else "disable", asdict(item))
+    # v2 rows are written before the change and get "done" after it; older rows were only ever
+    # written after a successful change.
+    row = common.journal_add("startup_manager", item.id, "enable" if enable else "disable", dict(asdict(item), v=2))
     if kind in ("reg", "file"):
         if not d.get("approved"):
             raise ValueError("RunOnce entries can only be deleted")

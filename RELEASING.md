@@ -41,15 +41,20 @@ can't change a published release.
    run summary, its embedded version matches, and GitHub's attestation shows it was built by this
    repository's `build.yml` for that tag; all of that is checked before your key is opened:
    ```powershell
-   py -3.11 tools/release_sign.py sign --exe Nestsweep.exe --version 1.0.5 --notes-file notes.txt --expect-sha256 <SHA-256 from the run summary>
+   $commit = git rev-parse "v1.0.5^{commit}"
+   py -3.11 tools/release_sign.py sign --exe Nestsweep.exe --version 1.0.5 --notes-file notes.txt --expect-sha256 <SHA-256 from the run summary> --commit $commit
    ```
+   It works on a private copy of the exe, so every check and the signature cover the same bytes,
+   and the attestation must name exactly that commit.
    By default the release is a **required safety update**. For an optional release add
    `--min-safe <previous minimum>`, e.g. `--min-safe 1.0.5` for a non-critical 1.0.6.
 6. Upload the generated `Nestsweep.release.json` to the draft. Keep `Nestsweep.exe.sha256` there:
    copies older than 1.0.5 need it to update.
 7. Release notes on GitHub: write `[optional]` only for optional releases (copies older than 1.0.5
    read it). Never for 1.0.5.
-8. Publish. Immutability then locks the release.
+8. Publish **last**: only once the CI run is green and the draft lists exactly `Nestsweep.exe`,
+   `Nestsweep.exe.sha256` and `Nestsweep.release.json` (`gh release view v1.0.5 --json assets`).
+   Immutability then locks the release, so nothing can be added afterwards.
 9. Check: `py -3.11 tools/release_sign.py verify --manifest Nestsweep.release.json --exe Nestsweep.exe`,
    then update a VM running the previous version.
 

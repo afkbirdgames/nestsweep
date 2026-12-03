@@ -175,9 +175,14 @@ def _temp_base_ok(spec: str, base: str) -> bool:
 # ------------------------------------------------------------- parsing
 
 def load_rules(path: Path | None = None) -> list[Rule]:
+    """Raises if the rules file is missing, unreadable or holds no rules: an empty list would look
+    like a working Cleanup page and let a broken build acknowledge an update."""
     cp = configparser.RawConfigParser(strict=False, interpolation=None)
     cp.optionxform = str
-    cp.read(path or RULES_FILE, encoding="utf-8-sig")
+    if not cp.read(path or RULES_FILE, encoding="utf-8-sig"):
+        raise FileNotFoundError(f"the cleaning rules ({(path or RULES_FILE).name}) are missing from this copy")
+    if not [sec for sec in cp.sections() if sec != "Rule Vars"]:
+        raise ValueError("the cleaning rules file holds no rules")
     rule_vars = {}
     if cp.has_section("Rule Vars"):
         rule_vars = {k: [p.strip() for p in v.split(",")] for k, v in cp.items("Rule Vars")}
@@ -323,6 +328,40 @@ def reg_fingerprint(root: int, sub: str, value: str | None = None, depth: int = 
     return h.hexdigest()
 
 
+def reg_snapshot(root: int, sub: str, depth: int = 0) -> list[tuple[str, list[str]]]:
+    """Every subkey (relative path) and its value names, deepest first: exactly what the user
+    approved deleting. Cleaning removes these values and then only keys left empty, so anything
+    an app adds after the final check (a new value or subkey) survives."""
+    if depth > 32:
+        raise OSError("registry key is nested too deeply")
+    out = []
+    for child in sorted(common.reg_subkeys(root, sub)):
+        out += [(child + ("\\" + rel if rel else ""), names)
+                for rel, names in reg_snapshot(root, sub + "\\" + child, depth + 1)]
+    out.append(("", sorted(common.reg_values(root, sub))))
+    return out
+
+
+def _delete_snapshot(root: int, sub: str, snapshot) -> None:
+    """Delete the approved values, then each approved key only if nothing is left in it."""
+    for rel, names in snapshot:                       # deepest first
+        path = sub + ("\\" + rel if rel else "")
+        try:
+            with winreg.OpenKey(root, path, 0, winreg.KEY_SET_VALUE | winreg.KEY_READ) as k:
+                for n in names:
+                    try:
+                        winreg.DeleteValue(k, n)
+                    except FileNotFoundError:
+                        pass
+        except FileNotFoundError:
+            continue
+        if not common.reg_values(root, path) and not common.reg_subkeys(root, path):
+            try:
+                winreg.DeleteKey(root, path)          # fails if a subkey appeared meanwhile: then it stays
+            except OSError:
+                pass
+
+
 def _scan_reg_key(r: Rule, key: str, value: str | None, out: list[Finding]) -> None:
     try:
         root, sub = common.split_key(key)
@@ -332,7 +371,7 @@ def _scan_reg_key(r: Rule, key: str, value: str | None, out: list[Finding]) -> N
         return
     try:
         if value is None:
-            out.append(Finding(r.id, "reg", key, ident=("reg", reg_fingerprint(root, sub))))
+            out.append(Finding(r.id, "reg", key, ident=("reg", reg_fingerprint(root, sub), reg_snapshot(root, sub))))
         elif value in common.reg_values(root, sub):
             out.append(Finding(r.id, "reg", f"{key}|{value}", ident=("reg", reg_fingerprint(root, sub, value))))
     except OSError:
@@ -463,14 +502,16 @@ def clean(findings: list[Finding], progress=None) -> dict:
                         continue
                     key, _, value = f.target.partition("|")
                     root, sub = common.split_key(key)
-                    if not f.ident or tuple(f.ident) != ("reg", reg_fingerprint(root, sub, value or None)):
+                    if not f.ident or f.ident[0] != "reg" or f.ident[1] != reg_fingerprint(root, sub, value or None):
                         stats["changed"] += 1           # gained or changed entries since the analysis
                         continue
                     if value:
                         with winreg.OpenKey(root, sub, 0, winreg.KEY_SET_VALUE) as k:
                             winreg.DeleteValue(k, value)
+                    elif len(f.ident) > 2:
+                        _delete_snapshot(root, sub, f.ident[2])     # only what was approved
                     else:
-                        common.reg_delete_tree(root, sub)
+                        stats["changed"] += 1
                 elif f.kind == "action":
                     pins.release()            # our hold on a folder mustn't block the action
                     _run_action(f.target)

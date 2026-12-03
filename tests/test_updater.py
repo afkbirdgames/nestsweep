@@ -197,30 +197,59 @@ class HealthAndRollbackTest(unittest.TestCase):
         updater.health_file().write_text(json.dumps({"txn": "abc123", "version": updater.__version__, "pid": 50,
                                                      "ppid": 40, "time": 5, **over}))
 
-    def test_old_copy_is_kept_until_this_version_acknowledges(self):
-        st = updater.State({"update_pending": dict(self.pending, to="9.9.9")})
-        self.assertFalse(updater.mark_healthy(st, exe=str(self.cur)))      # another version's update
-        self.assertTrue(self.old.exists())
+    def started_for(self, txn):
+        return mock.patch.dict(os.environ, {updater.TXN_ENV: txn} if txn else {}, clear=False)
+
+    def test_new_copy_only_acknowledges_and_never_commits(self):
+        # R2-02: the new copy writes the acknowledgement; only the watcher removes the old copy.
         st = updater.State({"update_pending": dict(self.pending)})
-        self.assertTrue(updater.mark_healthy(st, exe=str(self.cur)))
-        self.assertFalse(self.old.exists())
-        self.assertIsNone(st.get("update_pending"))
+        with self.started_for("abc123"):
+            self.assertTrue(updater.acknowledge(st, exe=str(self.cur)))
+        self.assertTrue(self.old.exists())
+        self.assertIsNotNone(st.get("update_pending"))
         self.assertEqual(json.loads(updater.health_file().read_text())["txn"], "abc123")
 
-    def test_failed_acknowledgement_keeps_the_previous_copy(self):
-        # NEW-02: if the health acknowledgement can't be written, nothing is removed.
+    def test_a_copy_opened_any_other_way_acknowledges_nothing(self):
         st = updater.State({"update_pending": dict(self.pending)})
-        with mock.patch.object(Path, "write_text", side_effect=OSError("disk full")):
-            self.assertFalse(updater.mark_healthy(st, exe=str(self.cur)))
+        os.environ.pop(updater.TXN_ENV, None)
+        self.assertFalse(updater.acknowledge(st, exe=str(self.cur)))          # double-clicked, no handoff
+        with self.started_for("someone-else"):
+            self.assertFalse(updater.acknowledge(st, exe=str(self.cur)))
+        st = updater.State({"update_pending": dict(self.pending, to="9.9.9")})
+        with self.started_for("abc123"):
+            self.assertFalse(updater.acknowledge(st, exe=str(self.cur)))      # another version's update
+        self.assertFalse(updater.health_file().exists())
+
+    def test_failed_acknowledgement_keeps_the_previous_copy(self):
+        st = updater.State({"update_pending": dict(self.pending)})
+        with self.started_for("abc123"), mock.patch.object(Path, "write_text", side_effect=OSError("disk full")):
+            self.assertFalse(updater.acknowledge(st, exe=str(self.cur)))
         self.assertTrue(self.old.exists())
         self.assertIsNotNone(st.get("update_pending"))
 
-    def test_watch_needs_this_transaction_from_the_launched_process(self):
+    def test_watcher_commits_after_a_valid_acknowledgement(self):
         st = updater.State({"update_pending": dict(self.pending)})
         proc = mock.Mock(pid=40)
         proc.poll.return_value = None
         self.ack()
         self.assertEqual(updater.watch_new_version(proc, st, timeout=10, sleep=lambda s: None), "ok")
+        self.assertFalse(self.old.exists())
+        self.assertIsNone(st.get("update_pending"))
+
+    def test_stale_record_is_finished_only_after_every_deadline(self):
+        st = updater.State({"update_pending": dict(self.pending, time=1000.0)})
+        self.assertFalse(updater.reconcile_stale(st, exe=str(self.cur), now=lambda: 1000.0 + 60))
+        self.assertTrue(self.old.exists())
+        self.assertTrue(updater.reconcile_stale(st, exe=str(self.cur), now=lambda: 1000.0 + updater.HEALTH_TIMEOUT + 121))
+        self.assertFalse(self.old.exists())
+        st = updater.State({"update_pending": dict(self.pending, to="0.0.1", time=0.0)})
+        self.old.write_bytes(b"old")
+        self.assertFalse(updater.reconcile_stale(st, exe=str(self.cur), now=lambda: 10_000.0))
+
+    def test_watch_needs_this_transaction_from_the_launched_process(self):
+        st = updater.State({"update_pending": dict(self.pending)})
+        proc = mock.Mock(pid=40)
+        proc.poll.return_value = None
         for stale in ({"txn": "other"}, {"version": "0.0.1"}, {"pid": 1, "ppid": 2}):
             self.ack(**stale)
             st = updater.State({"update_pending": dict(self.pending)})
@@ -313,11 +342,28 @@ class TransactionTest(KeyedTest):
         with mock.patch.object(common, "is_admin", return_value=True), self.assertRaises(PermissionError):
             updater.relaunch(str(self.cur))
 
-    def test_relaunch_gives_the_new_copy_a_fresh_pyinstaller_environment(self):
+    def test_relaunch_gives_the_new_copy_a_fresh_environment_and_its_transaction(self):
         with mock.patch.object(common, "is_admin", return_value=False), mock.patch.object(common, "release_instance_lock"), \
+                mock.patch.object(common, "instance_lock_handle", return_value=None), \
                 mock.patch.object(updater.subprocess, "Popen") as popen:
+            updater.relaunch(str(self.cur), txn="t1")
+            env = popen.call_args.kwargs["env"]
+            self.assertEqual((env["PYINSTALLER_RESET_ENVIRONMENT"], env[updater.TXN_ENV]), ("1", "t1"))
             updater.relaunch(str(self.cur))
-        self.assertEqual(popen.call_args.kwargs["env"]["PYINSTALLER_RESET_ENVIRONMENT"], "1")
+            self.assertNotIn(updater.TXN_ENV, popen.call_args.kwargs["env"])        # rollback launch
+
+    @unittest.skipUnless(os.name == "nt", "Windows handle inheritance")
+    def test_instance_lock_is_handed_to_the_new_process(self):
+        with mock.patch.object(common, "is_admin", return_value=False), \
+                mock.patch.object(common, "instance_lock_handle", return_value=1234), \
+                mock.patch.object(updater.os, "set_handle_inheritable"), \
+                mock.patch.object(common, "release_instance_lock") as rel, \
+                mock.patch.object(updater.subprocess, "Popen") as popen:
+            updater.relaunch(str(self.cur), txn="t1")
+        kw = popen.call_args.kwargs
+        self.assertEqual(kw["env"][common.LOCK_ENV], "1234")
+        self.assertEqual(kw["startupinfo"].lpAttributeList["handle_list"], [1234])
+        rel.assert_called_once()                     # released only after the new process has its copy
 
 
 class BundleMismatchTest(unittest.TestCase):
@@ -343,6 +389,17 @@ class BundleMismatchTest(unittest.TestCase):
             entry.main()
         env = popen.call_args.kwargs["env"]
         self.assertEqual((env[entry.RESET], env[entry.REEXEC_MARK]), ("1", "1"))
+
+    def test_second_mismatch_stops_instead_of_running_mixed_code(self):
+        from nestsweep import __main__ as entry
+        with mock.patch.object(entry.sys, "frozen", True, create=True), \
+                mock.patch.object(entry.sys, "_MEIPASS", tempfile.mkdtemp(), create=True), \
+                mock.patch.dict(os.environ, {entry.REEXEC_MARK: "1"}), mock.patch("subprocess.Popen") as popen, \
+                mock.patch.object(entry, "_fatal") as fatal, self.assertRaises(SystemExit) as stop:
+            entry.main()                 # would import the UI (and fail here) if it carried on
+        self.assertEqual(stop.exception.code, 1)
+        fatal.assert_called_once()
+        popen.assert_not_called()
 
     def test_spec_ships_the_build_version(self):
         spec = (Path(__file__).resolve().parents[1] / "nestsweep.spec").read_text(encoding="utf-8")

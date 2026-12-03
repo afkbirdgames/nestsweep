@@ -156,12 +156,16 @@ def _restore_entry(e: Entry, orig: dict) -> None:
             cp = common.run(["sc", "start", e.name])
             if cp.returncode not in (0, 1056):        # 1056: already running
                 raise RuntimeError(f"its setting is back, but it didn't start ({cp.returncode})")
-            # "Start requested" isn't "running": a service can fail moments later.
+            # "Start requested" isn't "running", and running for a moment isn't staying up: it must
+            # be seen running, and still running a few seconds later.
             for _ in range(15):
                 if _service_running(e.name):
                     break
                 _sleep(1)
             else:
+                raise RuntimeError("its setting is back, but it didn't start")
+            _sleep(3)
+            if not _service_running(e.name):
                 raise RuntimeError("its setting is back, but it stopped again right after starting")
     elif orig.get("origEnabled"):
         item = startup_manager.StartupItem(**e.detail["item"])

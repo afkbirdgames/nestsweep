@@ -10,9 +10,10 @@ from the Uninstaller page, or delete it for good when they're sure.
                                                              (administrators and SYSTEM only)
 
 A record is trusted only as far as it can be checked: its id must name its own slot, the stored
-item must sit directly in that slot and be the same object that was moved in (file identity), and
-a restore destination must be a place this root could have taken it from, with no junction in
-the folders leading to it. The machine quarantine is only used while its folder and manifest are
+item must sit directly in that slot and be the same object that was moved in (file identity,
+recorded before the move), and a restore destination must be a place this root could have taken
+it from. Every move is done through a handle to the checked object, into a destination folder
+that is held open and checked to have no junction or link on its path. The machine quarantine is only used while its folder and manifest are
 verifiably administrators-only.
 
 If the item is on a drive with no quarantine folder (D:\\Games\\...), it can't be moved somewhere
@@ -103,17 +104,21 @@ def move_in(path: str, program: str, kind: str, size: int = 0, expect=None) -> d
         raise OSError("it's on a different drive from Nestsweep's quarantine, so it couldn't be moved "
                       "somewhere it can be restored from. It was left in place.")
     is_dir = kind == "folder"
+    pre = list(safety.file_identity(path, is_dir=is_dir))
+    if expect is not None and not safety.same_identity(expect, pre, is_dir):
+        raise safety.ChangedSinceScan(f"{path} changed since it was reviewed, so it was left alone")
     entry = {"id": uuid.uuid4().hex[:12], "original": os.path.abspath(path), "program": program, "kind": kind,
-             "size": size, "time": time.strftime("%Y-%m-%d %H:%M:%S")}
+             "size": size, "time": time.strftime("%Y-%m-%d %H:%M:%S"), "ident": pre[:2]}
     slot = root / entry["id"]
     slot.mkdir()
     stored = slot / os.path.basename(entry["original"].rstrip("\\/"))
-    entries = _load(root)
     entry["stored"] = str(stored)
-    _save(root, entries + [entry])            # recorded first: a crash mid-move still leaves a trail
+    entries = _prune(_load(root))
+    # Recorded, identity included, before anything moves: whatever happens next, a moved item
+    # always has a record that Put back and Delete for good accept.
+    _save(root, entries + [entry])
     try:
-        safety.move_by_handle(path, str(stored), expect=expect, is_dir=is_dir)
-        entry["ident"] = list(safety.file_identity(str(stored), is_dir=is_dir)[:2])
+        safety.move_by_handle(path, str(stored), expect=pre, is_dir=is_dir)
     except Exception:
         if not os.path.lexists(stored):
             _save(root, entries)
@@ -121,10 +126,22 @@ def move_in(path: str, program: str, kind: str, size: int = 0, expect=None) -> d
                 slot.rmdir()
             except OSError:
                 pass
-            raise
-        entry["ident"] = None                  # moved, but couldn't be identified: restore refuses it
-    _save(root, entries + [entry])
+        raise
     return entry
+
+
+def _prune(entries: list) -> list:
+    """Drop records of moves that never happened (crash before the rename): nothing in the slot."""
+    out = []
+    for e in entries:
+        if isinstance(e, dict) and e.get("stored") and not os.path.lexists(str(e["stored"])):
+            try:
+                Path(str(e["stored"])).parent.rmdir()        # only if empty
+            except OSError:
+                pass
+            continue
+        out.append(e)
+    return out
 
 
 def list_items() -> list[dict]:
@@ -210,10 +227,16 @@ def purge(entry_id: str) -> None:
     """Delete a quarantined item for good: only this record's own slot, after checking it."""
     root, entries, e = _find(entry_id)
     stored = _checked_stored(root, e)
-    if stored.is_dir():
-        shutil.rmtree(stored)                  # Python 3.8+ removes junctions without following them
+    # First move the checked object (through its handle) to a fresh name inside its own slot, then
+    # delete that. Only this record's object can end up there. The quarantine folders are the
+    # user's own (per-user) or administrators-only (machine, verified above).
+    doomed = stored.parent / ("deleting-" + uuid.uuid4().hex[:8])
+    is_dir = e.get("kind") == "folder"
+    safety.move_by_handle(str(stored), str(doomed), expect=e["ident"], is_dir=is_dir)
+    if is_dir:
+        shutil.rmtree(doomed)                  # Python 3.8+ removes junctions without following them
     else:
-        stored.unlink()
+        doomed.unlink()
     try:
         stored.parent.rmdir()
     except OSError:
