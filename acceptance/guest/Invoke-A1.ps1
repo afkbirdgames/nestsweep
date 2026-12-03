@@ -3,15 +3,20 @@
   Checklist A1: run the audited test suite twice, unmodified, and record who ran it.
 
 .DESCRIPTION
-  Run 1 runs as a temporary *standard* user (created here, removed afterwards) through Task
-  Scheduler, so it has no administrator token and no link privilege. Run 2 runs in the current,
-  elevated session (link privilege available). Both use the exact command A1 names:
+  Both runs execute as a temporary *standard* user (created here, removed afterwards) through Task
+  Scheduler, so neither has an administrator token:
+    run 1: as Windows is (no link privilege on a default client install);
+    run 2: with Developer Mode switched on for the run, which lets a standard user create
+           symbolic links. A1 allows "elevated or Developer Mode"; Developer Mode is used because
+           the audited suite assumes a non-elevated user (install() correctly refuses an elevated
+           caller, so an elevated run fails those tests). Developer Mode is restored afterwards.
+  Both use the exact command A1 names:
       python -m unittest discover -s tests -v
   with GITHUB_ACTIONS=1, from -Repo. Each run writes runN.log and runN-identity.txt (IS_ADMIN=0/1,
-  whoami /groups) to -OutDir; acceptance/a1_grade.py grades them.
+  LINK_PRIV=0/1 from a real symlink attempt, whoami /groups) to -OutDir; a1_grade.py grades them.
 
   Used both by .github/workflows/acceptance.yml and inside the Windows 10/11 VMs. Must be started
-  from an elevated PowerShell (it creates the temporary user and runs run 2).
+  from an elevated PowerShell (it creates the temporary user and toggles Developer Mode).
 
 .EXAMPLE
   .\Invoke-A1.ps1 -Repo C:\accept\candidate -OutDir C:\accept\out
@@ -31,11 +36,23 @@ $OutDir = (Resolve-Path $OutDir).Path
 
 $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
 if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-    throw "Start this from an elevated PowerShell: it creates a temporary standard user and runs run 2 elevated."
+    throw "Start this from an elevated PowerShell: it creates a temporary standard user and toggles Developer Mode."
 }
 
-# No % signs: this line goes into a .cmd file, where % starts a variable.
-$identityPy = "import ctypes; print('IS_ADMIN=' + str(int(bool(ctypes.windll.shell32.IsUserAnAdmin()))))"
+# Who the run really is: admin token or not, and whether it can create a symbolic link.
+$identityPy = Join-Path $OutDir "identity.py"
+@"
+import ctypes, os, tempfile
+print('IS_ADMIN=' + str(int(bool(ctypes.windll.shell32.IsUserAnAdmin()))))
+d = tempfile.mkdtemp()
+t = os.path.join(d, 't')
+open(t, 'w').close()
+try:
+    os.symlink(t, os.path.join(d, 'l'))
+    print('LINK_PRIV=1')
+except OSError as e:
+    print('LINK_PRIV=0 ' + repr(e))
+"@ | Set-Content -Path $identityPy -Encoding ASCII
 
 function Write-RunScript([string] $n) {
     # A .cmd the run's user executes: identity first, then the exact A1 command, exit code last.
@@ -45,7 +62,7 @@ function Write-RunScript([string] $n) {
 set GITHUB_ACTIONS=1
 set PYTHONIOENCODING=utf-8
 cd /d "$Repo"
-"$Python" -c "$identityPy" > "$OutDir\run$n-identity.txt" 2>&1
+"$Python" "$identityPy" > "$OutDir\run$n-identity.txt" 2>&1
 whoami /groups >> "$OutDir\run$n-identity.txt" 2>&1
 "$Python" -m unittest discover -s tests -v > "$OutDir\run$n.log" 2>&1
 echo %ERRORLEVEL% > "$OutDir\run$n.exit"
@@ -53,11 +70,22 @@ echo %ERRORLEVEL% > "$OutDir\run$n.exit"
     return $cmd
 }
 
+$devKey = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock"
+function Set-DeveloperMode([object] $value) {
+    if (-not (Test-Path $devKey)) { New-Item -Path $devKey -Force | Out-Null }
+    if ($null -eq $value) { Remove-ItemProperty -Path $devKey -Name AllowDevelopmentWithoutDevLicense -ErrorAction SilentlyContinue }
+    else { New-ItemProperty -Path $devKey -Name AllowDevelopmentWithoutDevLicense -PropertyType DWord -Value $value -Force | Out-Null }
+}
+
 function Invoke-Run2 {
-    Write-Host "== A1 run 2 (elevated) =="
-    $cmd = Write-RunScript "2"
-    & cmd.exe /c "`"$cmd`""
-    Write-Host ("run 2 exit code: " + (Get-Content (Join-Path $OutDir "run2.exit")).Trim())
+    Write-Host "== A1 run 2 (temporary standard user, Developer Mode on) =="
+    $before = (Get-ItemProperty -Path $devKey -Name AllowDevelopmentWithoutDevLicense -ErrorAction SilentlyContinue).AllowDevelopmentWithoutDevLicense
+    try {
+        Set-DeveloperMode 1
+        Invoke-AsTempUser "2"
+    } finally {
+        Set-DeveloperMode $before
+    }
 }
 
 function Set-BatchLogonRight([string] $sid, [bool] $grant) {
@@ -90,23 +118,27 @@ function Set-BatchLogonRight([string] $sid, [bool] $grant) {
 
 function Invoke-Run1 {
     Write-Host "== A1 run 1 (temporary standard user) =="
+    Invoke-AsTempUser "1"
+}
+
+function Invoke-AsTempUser([string] $n) {
     $user = "nsA1" + (Get-Random -Maximum 99999)
     $chars = [char[]]"ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!#%+"
     $pw = -join (1..24 | ForEach-Object { $chars | Get-Random })
     $secure = ConvertTo-SecureString $pw -AsPlainText -Force
     New-LocalUser -Name $user -Password $secure -PasswordNeverExpires -AccountNeverExpires `
-        -Description "Nestsweep A1 run 1 (temporary)" | Out-Null
+        -Description "Nestsweep A1 run $n (temporary)" | Out-Null
     Add-LocalGroupMember -Group "Users" -Member $user -ErrorAction SilentlyContinue
     $sid = (New-Object Security.Principal.NTAccount($user)).Translate([Security.Principal.SecurityIdentifier]).Value
-    $task = "NestsweepA1Run1_$user"
-    $exitFile = Join-Path $OutDir "run1.exit"
+    $task = "NestsweepA1Run${n}_$user"
+    $exitFile = Join-Path $OutDir "run$n.exit"
     Remove-Item $exitFile -ErrorAction SilentlyContinue
     try {
         Set-BatchLogonRight $sid $true
         # The standard user needs to read the checkout and write logs and test scratch files there.
         & icacls $Repo /grant "${user}:(OI)(CI)M" /T /Q | Out-Null
         & icacls $OutDir /grant "${user}:(OI)(CI)M" /T /Q | Out-Null
-        $cmd = Write-RunScript "1"
+        $cmd = Write-RunScript $n
         $action = New-ScheduledTaskAction -Execute "cmd.exe" -Argument "/c `"$cmd`""
         $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes $TimeoutMinutes) `
             -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
@@ -128,13 +160,13 @@ function Invoke-Run1 {
         }
         if (-not (Test-Path $exitFile)) {
             $info = Get-ScheduledTaskInfo -TaskName $task
-            $diag = Join-Path $OutDir "run1-task-diagnostics.txt"
+            $diag = Join-Path $OutDir "run$n-task-diagnostics.txt"
             "state=$((Get-ScheduledTask -TaskName $task).State) lastResult=$($info.LastTaskResult) lastRun=$($info.LastRunTime)" |
                 Set-Content $diag
             Get-ChildItem $OutDir | Format-Table -AutoSize | Out-String | Add-Content $diag
-            throw "run 1 didn't finish (last result $($info.LastTaskResult)); see $diag"
+            throw "run $n didn't finish (last result $($info.LastTaskResult)); see $diag"
         }
-        Write-Host ("run 1 exit code: " + (Get-Content $exitFile).Trim())
+        Write-Host ("run $n exit code: " + (Get-Content $exitFile).Trim())
     }
     finally {
         Unregister-ScheduledTask -TaskName $task -Confirm:$false -ErrorAction SilentlyContinue

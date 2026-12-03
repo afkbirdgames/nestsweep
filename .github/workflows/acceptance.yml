@@ -47,9 +47,21 @@ jobs:
           python -m pip install --require-hashes --no-build-isolation -r requirements-build.lock
           python --version
           python -m pip freeze
-      - name: A1 runs 1 (standard user) and 2 (elevated)
+      - name: A1 runs 1 (standard user) and 2 (standard user, Developer Mode)
         shell: pwsh
         run: ./tooling/acceptance/guest/Invoke-A1.ps1 -Repo candidate -OutDir out
+      - name: Identities, skips and failure details (into the log)
+        if: always()
+        shell: pwsh
+        run: |
+          foreach ($n in 1, 2) {
+            "===== run $n identity"; Get-Content "out/run$n-identity.txt" -ErrorAction SilentlyContinue | Select-Object -First 3
+            "===== run $n skips"; Select-String -Path "out/run$n.log" -Pattern "\.\.\. skipped|^skipped" -ErrorAction SilentlyContinue | ForEach-Object { $_.Line }
+            "===== run $n failures"
+            $text = Get-Content "out/run$n.log" -Raw -ErrorAction SilentlyContinue
+            if ($text) { [regex]::Matches($text, "(?ms)^(FAIL|ERROR): .*?(?=^(FAIL|ERROR): |^-{70}\s*$\s*^Ran )") | ForEach-Object { $_.Value } }
+            Get-Content "out/run$n.log" -Tail 4 -ErrorAction SilentlyContinue
+          }
       - name: Grade A1
         shell: pwsh
         run: |

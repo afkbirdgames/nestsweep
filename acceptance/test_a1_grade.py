@@ -47,8 +47,8 @@ def run1_log(**kw):
     return log(over, **kw)
 
 
-def grade(r1, r2, admin1=False, admin2=True):
-    return g.grade(g.parse(r1), g.parse(r2), admin1, admin2)
+def grade(r1, r2, admin1=False, link2=True):
+    return g.grade(g.parse(r1), g.parse(r2), admin1, link2)
 
 
 class GraderTest(unittest.TestCase):
@@ -92,8 +92,9 @@ class GraderTest(unittest.TestCase):
 
     def test_identity_is_enforced(self):
         self.assertFalse(grade(run1_log(), log(), admin1=True)[0])        # run 1 elevated
-        self.assertFalse(grade(run1_log(), log(), admin2=False)[0])       # run 2 not elevated
+        self.assertFalse(grade(run1_log(), log(), link2=False)[0])        # run 2 can't create links
         self.assertFalse(grade(run1_log(), log(), admin1=None)[0])        # unknown
+        self.assertFalse(grade(run1_log(), log(), link2=None)[0])
 
     def test_missing_class_fails(self):
         r2 = "\n".join(l for l in log().splitlines() if "Round9RecheckTest" not in l)

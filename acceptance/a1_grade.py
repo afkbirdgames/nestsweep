@@ -6,7 +6,8 @@ The rules are docs/RELEASE-CHECKLIST.md A1, applied mechanically. Nothing is loo
     privilege reason; plus the one Windows skip that is there by design
   * run 2 (elevated or Developer Mode): none of the link tests skip; only the by-design skip
   * neither run: the never-skipped classes and tests are present and not skipped
-  * run 1 must really be a standard user, run 2 really elevated (identity files from Invoke-A1)
+  * run 1 must really be a standard user; run 2 must really be able to create symbolic links
+    (elevated or Developer Mode; identity files from Invoke-A1 record IS_ADMIN and LINK_PRIV)
 Any skip the rules don't name fails the gate: someone has to look at it and decide.
 
     python acceptance/a1_grade.py --run1 out/run1.log --run1-identity out/run1-identity.txt \
@@ -76,10 +77,19 @@ def parse(text: str) -> Run:
     return run
 
 
-def grade(run1: Run, run2: Run, admin1: bool | None, admin2: bool | None) -> tuple[bool, list[str], list[str]]:
-    """Returns (passed, problems, notes)."""
+def grade(run1: Run, run2: Run, admin1: bool | None, link2: bool | None) -> tuple[bool, list[str], list[str]]:
+    """Returns (passed, problems, notes). admin1: run 1 had an admin token; link2: run 2 could
+    create symbolic links."""
     problems, notes = [], []
-    for label, run, admin, want_admin in (("run 1", run1, admin1, False), ("run 2", run2, admin2, True)):
+    if admin1 is None:
+        problems.append("run 1: no identity recorded (can't tell whether it ran as a standard user)")
+    elif admin1:
+        problems.append("run 1: ran elevated, but A1 requires a standard user")
+    if link2 is None:
+        problems.append("run 2: no identity recorded (can't tell whether it could create links)")
+    elif not link2:
+        problems.append("run 2: couldn't create symbolic links; A1 requires an elevated or Developer Mode run")
+    for label, run in (("run 1", run1), ("run 2", run2)):
         if run.ran is None or not run.results:
             problems.append(f"{label}: no test results found in the log")
             continue
@@ -89,11 +99,6 @@ def grade(run1: Run, run2: Run, admin1: bool | None, admin2: bool | None) -> tup
         problems += [f"{label}: {k} {run.results[k][0]}" for k in sorted(bad)]
         if run.ran != len(run.results):
             notes.append(f"{label}: summary says {run.ran} tests ran, {len(run.results)} results parsed")
-        if admin is None:
-            problems.append(f"{label}: no identity recorded (can't tell whether it ran elevated)")
-        elif admin != want_admin:
-            problems.append(f"{label}: ran {'elevated' if admin else 'as a standard user'}, "
-                            f"but A1 requires {'elevated' if want_admin else 'a standard user'}")
         for key, (st, reason) in sorted(run.results.items()):
             if st != "skipped":
                 continue
@@ -118,14 +123,14 @@ def grade(run1: Run, run2: Run, admin1: bool | None, admin2: bool | None) -> tup
     return not problems, sorted(set(problems), key=problems.index), notes
 
 
-def _identity(path: str | None) -> bool | None:
+def _identity(path: str | None, field: str) -> bool | None:
     if not path:
         return None
     try:
-        text = open(path, encoding="utf-8", errors="replace").read()
+        text = _read(path)
     except OSError:
         return None
-    m = re.search(r"IS_ADMIN=(\d)", text)
+    m = re.search(field + r"=(\d)", text)
     return None if not m else m.group(1) == "1"
 
 
@@ -143,7 +148,7 @@ def _read(path: str) -> str:
 
 def markdown(run1: Run, run2: Run, passed: bool, problems: list[str], notes: list[str]) -> str:
     out = [f"## Checklist A1: {'PASS' if passed else 'FAIL'}", ""]
-    for label, run in (("Run 1 (standard user)", run1), ("Run 2 (elevated / Developer Mode)", run2)):
+    for label, run in (("Run 1 (standard user)", run1), ("Run 2 (Developer Mode or elevated)", run2)):
         skipped = sorted((k, r) for k, (st, r) in run.results.items() if st == "skipped")
         counts = {}
         for st, _ in run.results.values():
@@ -167,7 +172,8 @@ def main(argv=None) -> int:
     ap.add_argument("--markdown")
     a = ap.parse_args(argv)
     run1, run2 = parse(_read(a.run1)), parse(_read(a.run2))
-    passed, problems, notes = grade(run1, run2, _identity(a.run1_identity), _identity(a.run2_identity))
+    passed, problems, notes = grade(run1, run2, _identity(a.run1_identity, "IS_ADMIN"),
+                                    _identity(a.run2_identity, "LINK_PRIV"))
     md = markdown(run1, run2, passed, problems, notes)
     print(md)
     if a.markdown:
