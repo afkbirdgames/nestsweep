@@ -97,7 +97,9 @@ Nestsweep is built to leave something behind rather than delete the wrong thing.
     task program).
   - Leftover folders and shortcuts are moved to Nestsweep's **quarantine** on the same drive, not
     deleted, and can be put back from the Uninstaller page. Something that can't be moved there
-    is left in place.
+    is left in place. A quarantined shortcut can be deleted for good. A quarantined folder can't
+    be deleted from Nestsweep in this version (use **Show in folder** and delete it in Explorer).
+    If the quarantine's records ever can't be read, nothing is moved until they are fixed.
 - **Sleep mode and Startup** never touch Microsoft, svchost, Windows-folder or protected
   (anti-malware) services, or tasks under `\Microsoft\`. Security software (anything Windows
   Security Center reports, plus antivirus, firewall, VPN and backup tools), audio and touchpad
@@ -123,6 +125,13 @@ Nestsweep is built to leave something behind rather than delete the wrong thing.
   - Windows tools are always run from System32.
   - Names that come from the system, such as task or package names, are passed to PowerShell
     as data, never as part of a script.
+
+## If Nestsweep won't start or update
+
+If an update was interrupted (for example by a power cut) and the shortcut can't find
+`Nestsweep.exe`, or **Update now** keeps saying the last update is still being finished, follow
+[docs/RECOVERY.md](docs/RECOVERY.md). It takes a minute in File Explorer and needs no
+administrator rights.
 
 Found a security problem? Please report it privately through the repository's **Security** tab
 rather than opening a public issue.

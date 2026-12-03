@@ -1,5 +1,8 @@
 # Windows VM testing for v1.0.5
 
+> The release gate is [RELEASE-CHECKLIST.md](RELEASE-CHECKLIST.md). It requires sections 1–6, 8 and 9 below
+> (and the required-update items of 7b); its sections C–H replace the self-update items of 7 and 7b.
+
 Unit tests and CI cover the logic. These checks need real Windows, real devices or real UI. Run
 them in disposable VMs (snapshot first, revert after each section). Record pass/fail and any notes
 in the table at the end.

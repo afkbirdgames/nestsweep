@@ -9,6 +9,7 @@ whatever Nestsweep is there, exactly as a user would. The checks are about outco
   * a quarantined item is never shown as restorable when part of it has already been deleted.
 """
 import hashlib
+import json
 import os
 import shutil
 import sys
@@ -124,16 +125,18 @@ class UpdateInterruptionTest(unittest.TestCase):
         self.run_patched(patches, go)
 
     def restart(self, store, healthy=True):
-        """Every process is gone. The user starts Nestsweep.exe, or exe.old if that is all there is.
+        """Every process is gone. The user starts Nestsweep.exe. If the shortcut is broken (no
+        Nestsweep.exe), they follow docs/RECOVERY.md: rename Nestsweep.exe.old to Nestsweep.exe in
+        Explorer, then start it. The started copy holds the instance lock, as app.main does.
         Returns the version that ended up running from the main path."""
         st = updater.State(store)
-        if self.cur.exists():
-            exe = str(self.cur)
-        else:
+        if not self.cur.exists():
             self.assertTrue(self.old.exists(), "no Nestsweep left to start")
-            exe = str(self.old)
+            os.rename(self.old, self.cur)             # the manual recovery step
+        exe = str(self.cur)
         version = TO if Path(exe).read_bytes() == NEW else FROM
-        base = self.common_patches(version, exe) + [mock.patch.object(common, "process_state", return_value="gone")]
+        base = self.common_patches(version, exe) + [mock.patch.object(common, "process_state", return_value="gone"),
+                                                    mock.patch.object(common, "instance_lock_handle", return_value=1)]
 
         def go():
             if version == TO and not healthy:
@@ -254,12 +257,27 @@ class UpdateInterruptionTest(unittest.TestCase):
         self.assertEqual(self.old.read_bytes(), OLD)
         self.assertIsNotNone(store["update_pending"])
 
-    def test_moved_install_does_not_block_updates(self):
+    def test_moved_install_is_cleared_only_by_a_self_checked_copy(self):
         store = {"update_pending": {"txn": "t", "from": FROM, "to": TO, "exe": str(self.tmp / "gone" / "Nestsweep.exe"),
                                     "old": str(self.tmp / "gone" / "Nestsweep.exe.old"), "phase": "launched",
                                     "time": 0.0}}
         self.cur.write_bytes(OLD)
-        self.assertFalse(self.preflight_blocks(store))
+        self.assertTrue(self.preflight_blocks(store))                   # not before the self-check
+        self.restart(store)                                             # self-checked start
+        self.assertIsNone(store.get("update_pending"))
+
+    def test_starting_exe_old_directly_restores_the_name(self):
+        """For someone who starts Nestsweep.exe.old some other way (e.g. from a command line)."""
+        self.old.write_bytes(OLD)
+        store = {"update_pending": {"txn": "t", "from": FROM, "to": TO, "exe": str(self.cur), "old": str(self.old),
+                                    "phase": "staged", "time": 0.0}}
+        st = updater.State(store)
+        with mock.patch.object(common, "instance_lock_handle", return_value=None):
+            self.assertIsNotNone(updater.recover(st, healthy=True, exe=str(self.old), version=FROM))  # no lock: wait
+        self.assertFalse(self.cur.exists())
+        with mock.patch.object(common, "instance_lock_handle", return_value=1):
+            self.assertIsNone(updater.recover(st, healthy=True, exe=str(self.old), version=FROM))
+        self.assertEqual(self.cur.read_bytes(), OLD)
 
     def test_unrecorded_old_copy_is_kept_and_reported(self):
         self.cur.write_bytes(OLD)
@@ -268,11 +286,11 @@ class UpdateInterruptionTest(unittest.TestCase):
             self.run_patched(self.common_patches(FROM, str(self.cur)),
                              lambda: updater.install(self.info, state=updater.State({})))
         self.assertIn("Nestsweep.exe.old", str(e.exception))
+        self.assertIn("Move it to another folder", str(e.exception))
         self.assertTrue(self.old.exists())
 
 
-class QuarantineInterruptionTest(unittest.TestCase):
-    """Delete for good, killed at every step; and the states a record can be in."""
+class QuarantineTestBase(unittest.TestCase):
     def setUp(self):
         self.home = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.home, True)
@@ -282,45 +300,271 @@ class QuarantineInterruptionTest(unittest.TestCase):
                   mock.patch.object(common, "APP_DIR", self.appdir), mock.patch.object(common, "journal_add")):
             p.start()
             self.addCleanup(p.stop)
-        self.item = self.home / "AppData" / "Roaming" / "Vendor"
+        self.folder = self.home / "AppData" / "Roaming" / "Vendor"
+        self.lnk = self.home / "AppData" / "Roaming" / "Microsoft" / "Windows" / "Start Menu" / "Vendor.lnk"
 
-    def make_entry(self):
-        self.item.mkdir(parents=True, exist_ok=True)
-        for i in range(4):
-            (self.item / f"f{i}.dat").write_bytes(b"x" * 10)
-        (self.item / "sub").mkdir(exist_ok=True)
-        (self.item / "sub" / "deep.dat").write_bytes(b"y")
-        return quarantine.move_in(str(self.item), "Vendor", "folder")
+    def make_folder(self):
+        self.folder.mkdir(parents=True, exist_ok=True)
+        for i in range(3):
+            (self.folder / f"f{i}.dat").write_bytes(b"x" * 10)
+        return quarantine.move_in(str(self.folder), "Vendor", "folder")
+
+    def make_shortcut(self):
+        """A real shortcut on Windows (WScript.Shell), a stand-in file elsewhere. Moved in the way
+        the uninstaller does it: with the four-part identity it reviewed."""
+        self.lnk.parent.mkdir(parents=True, exist_ok=True)
+        if os.name == "nt":
+            common.powershell("$s = (New-Object -ComObject WScript.Shell).CreateShortcut($env:NS_LNK);"
+                              " $s.TargetPath = $env:NS_TARGET; $s.Save()",
+                              args={"lnk": str(self.lnk), "target": os.environ.get("COMSPEC", "cmd.exe")}, strict=True)
+        else:
+            self.lnk.write_bytes(b"L\0\0\0 shortcut")
+        reviewed = list(safety.file_identity(str(self.lnk)))
+        return quarantine.move_in(str(self.lnk), "Vendor", "shortcut", expect=reviewed)
 
     def listed(self, ident):
-        return next((i for i in quarantine.list_items() if i["id"] == ident), None)
+        return next((i for i in quarantine.list_items()["items"] if i["id"] == ident), None)
 
-    def reset(self):
+    def manifest(self):
+        return quarantine.user_root() / quarantine.MANIFEST
+
+
+class QuarantineShortcutTest(QuarantineTestBase):
+    """Codex round 5, blocker 3: a quarantined shortcut must be restorable and deletable. On Windows
+    this runs the native path (handle rename, handle delete) on a real .lnk."""
+    def test_shortcut_put_back(self):
+        e = self.make_shortcut()
+        self.assertFalse(self.lnk.exists())
+        item = self.listed(e["id"])
+        self.assertEqual((item["state"], item["restorable"], item["deletable"]), ("intact", True, True))
+        quarantine.restore(e["id"])
+        self.assertTrue(self.lnk.exists())
+        self.assertIsNone(self.listed(e["id"]))
+
+    def test_shortcut_delete_for_good(self):
+        e = self.make_shortcut()
+        quarantine.purge(e["id"])
+        self.assertFalse(Path(e["stored"]).exists())
+        self.assertIsNone(self.listed(e["id"]))
+
+    def test_existing_two_part_records_still_work(self):
+        """Records written by earlier 1.0.5 builds hold [volume, index] only."""
+        e = self.make_shortcut()
+        recs = json.loads(self.manifest().read_text())
+        self.assertEqual(len(recs[0]["ident"]), 2)
+        quarantine.restore(e["id"])
+        self.assertTrue(self.lnk.exists())
+
+    @unittest.skipUnless(os.name == "nt", "Windows sharing rules")
+    def test_open_file_blocks_delete_and_nothing_changes(self):
+        e = self.make_shortcut()
+        with open(e["stored"], "rb"):                 # Python opens without delete sharing on Windows
+            with self.assertRaises(OSError):
+                quarantine.purge(e["id"])
+        item = self.listed(e["id"])
+        self.assertEqual((item["state"], item["restorable"]), ("intact", True))
+        quarantine.purge(e["id"])
+        self.assertIsNone(self.listed(e["id"]))
+
+    def test_replaced_item_is_never_deleted_or_restored(self):
+        e = self.make_shortcut()
+        stored = Path(e["stored"])
+        imposter = stored.with_name("imposter.tmp")
+        imposter.write_bytes(b"something else entirely")      # created while the original still exists
+        os.replace(imposter, stored)
+        item = self.listed(e["id"])
+        self.assertEqual((item["state"], item["restorable"], item["deletable"], item["showable"]),
+                         ("changed", False, False, True))
+        for op in (quarantine.purge, quarantine.restore, quarantine.forget):
+            with self.assertRaises(OSError):
+                op(e["id"])
+        self.assertEqual(stored.read_bytes(), b"something else entirely")
+
+    def test_unstable_file_ids_refuse_the_move(self):
+        """Invariant 5: never quarantine what can't be recognised afterwards."""
+        self.lnk.parent.mkdir(parents=True, exist_ok=True)
+        self.lnk.write_bytes(b"L")
+        with mock.patch.object(safety, "stable_file_ids", return_value=False), self.assertRaises(OSError):
+            quarantine.move_in(str(self.lnk), "Vendor", "shortcut")
+        self.assertTrue(self.lnk.exists())
+        self.assertEqual(quarantine.list_items()["items"], [])
+
+
+class QuarantineFolderTest(QuarantineTestBase):
+    def test_folder_put_back(self):
+        e = self.make_folder()
+        quarantine.restore(e["id"])
+        self.assertEqual(len(list(self.folder.glob("*.dat"))), 3)
+
+    def test_folders_are_not_deleted_permanently(self):
+        """Restricted in round 6: no recursive permanent delete."""
+        e = self.make_folder()
+        with self.assertRaises(PermissionError):
+            quarantine.purge(e["id"])
+        self.assertEqual(len(list(Path(e["stored"]).glob("*.dat"))), 3)
+        item = self.listed(e["id"])
+        self.assertEqual((item["restorable"], item["deletable"], item["showable"]), (True, False, True))
+        self.assertEqual(quarantine.location(e["id"]), e["stored"])
+
+    def test_deleted_in_explorer_then_forgotten(self):
+        e = self.make_folder()
+        shutil.rmtree(e["stored"])                    # the user deleted it with Show in folder
+        item = self.listed(e["id"])
+        self.assertEqual((item["state"], item["forgettable"]), ("missing", True))
+        quarantine.forget(e["id"])
+        self.assertIsNone(self.listed(e["id"]))
+
+    def test_purging_records_from_round_5_builds_are_never_restorable(self):
+        e = self.make_folder()
         root = quarantine.user_root()
-        if root.exists():
-            shutil.rmtree(root)
-        if self.item.exists():
-            shutil.rmtree(self.item)
+        staging = root / f"{e['id']}.purging"
+        os.rename(e["stored"], staging)
+        recs = json.loads(self.manifest().read_text())
+        recs[0]["state"] = "purging"
+        quarantine._save(root, recs)
+        item = self.listed(e["id"])
+        self.assertEqual((item["state"], item["restorable"], item["deletable"], item["showable"], item["forgettable"]),
+                         ("purging", False, False, True, False))
+        self.assertEqual(quarantine.location(e["id"]), str(staging))
+        with self.assertRaises(PermissionError):
+            quarantine.restore(e["id"])
+        shutil.rmtree(staging)
+        quarantine.forget(e["id"])
+        self.assertIsNone(self.listed(e["id"]))
 
-    def test_every_crash_point_of_a_purge(self):
+    def test_moved_but_unverified_keeps_the_record_and_where(self):
+        """R4-04: the reported location is saved for recovery."""
+        real = safety.move_by_handle
+
+        def moved_then_unverified(path, dest, expect=None, is_dir=False):
+            real(path, dest, expect, is_dir)
+            raise safety.MovedButUnverified(path, dest, where="X:\\somewhere")
+        self.folder.mkdir(parents=True)
+        with mock.patch.object(safety, "move_by_handle", moved_then_unverified), \
+                self.assertRaises(safety.MovedButUnverified):
+            quarantine.move_in(str(self.folder), "Vendor", "folder")
+        items = quarantine.list_items()["items"]
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["where"], "X:\\somewhere")
+
+
+class QuarantineManifestTest(QuarantineTestBase):
+    """Codex round 5, blocker 4 / invariant 7."""
+    def test_damaged_manifest_is_never_treated_as_empty(self):
+        e = self.make_folder()
+        damaged = self.manifest().read_bytes()[:10]       # truncated, as after a bad write
+        self.manifest().write_bytes(damaged)
+        listing = quarantine.list_items()
+        self.assertEqual(listing["items"], [])
+        self.assertEqual(len(listing["damaged"]), 1)
+        other = self.home / "AppData" / "Roaming" / "Other"
+        other.mkdir(parents=True)
+        for op in (lambda: quarantine.move_in(str(other), "Other", "folder"), lambda: quarantine.restore(e["id"]),
+                   lambda: quarantine.purge(e["id"]), lambda: quarantine.forget(e["id"])):
+            with self.assertRaises(quarantine.QuarantineDamaged):
+                op()
+        self.assertEqual(self.manifest().read_bytes(), damaged)   # never overwritten
+        self.assertTrue(other.exists())                           # nothing moved
+        self.assertTrue(Path(e["stored"]).exists())
+
+    def test_previous_records_are_kept_as_a_backup(self):
+        first = self.make_folder()
+        self.lnk.parent.mkdir(parents=True, exist_ok=True)
+        self.lnk.write_bytes(b"L")
+        quarantine.move_in(str(self.lnk), "Vendor", "shortcut")
+        bak = json.loads((quarantine.user_root() / (quarantine.MANIFEST + ".bak")).read_text())
+        self.assertEqual([r["id"] for r in bak], [first["id"]])
+
+    def test_records_are_flushed_before_they_replace_the_manifest(self):
+        order = []
+        real_fsync, real_replace = os.fsync, os.replace
+        with mock.patch.object(quarantine.os, "fsync", lambda fd: (order.append("fsync"), real_fsync(fd))), \
+                mock.patch.object(quarantine.os, "replace", lambda a, b: (order.append("replace"), real_replace(a, b))):
+            self.make_folder()
+        self.assertEqual(order[:2], ["fsync", "replace"])
+        self.assertNotIn(["replace", "replace"], [order[i:i + 2] for i in range(len(order) - 1)])
+
+    def test_unreadable_other_area_is_skipped_not_damaged(self):
+        with mock.patch.object(quarantine, "_load", side_effect=lambda root: (_ for _ in ()).throw(
+                PermissionError("admin only")) if root == quarantine.machine_root() else []):
+            self.assertEqual(quarantine.list_items(), {"items": [], "damaged": []})
+
+
+class QuarantineInterruptionTest(QuarantineTestBase):
+    """A crash at every mutating step of move-in, put back and delete. On Windows the counted
+    steps are the native handle rename and handle delete themselves; elsewhere their stand-ins.
+    These are process interruptions, not power loss (see RELEASE-CHECKLIST G for hard resets)."""
+    def counted_patches(self, crash):
+        def counted(fn):
+            def inner(*a, **k):
+                crash.step()
+                return fn(*a, **k)
+            return inner
+        ps = [mock.patch.object(quarantine.os, "replace", counted(os.replace))]
+        if os.name == "nt":
+            ps += [mock.patch.object(safety._Win32, "rename", counted(safety._Win32.rename)),
+                   mock.patch.object(safety._Win32, "mark_delete", counted(safety._Win32.mark_delete))]
+        else:
+            ps += [mock.patch.object(safety.os, "rename", counted(os.rename)),
+                   mock.patch.object(quarantine.os, "remove", counted(os.remove))]
+        return ps
+
+    def crash_sweep(self, setup, operation, kind):
         n = 1
         while True:
-            self.reset()
-            ident = self.make_entry()["id"]
+            for p in (quarantine.user_root(), self.folder, self.lnk):
+                if p.is_dir():
+                    shutil.rmtree(p)
+                elif p.exists():
+                    p.unlink()
+            ident = setup()
             crash = CrashAt(n)
+            ps = self.counted_patches(crash)
+            for p in ps:
+                p.start()
+            try:
+                operation(ident)
+                crashed = False
+            except Crash:
+                crashed = True
+            finally:
+                for p in reversed(ps):
+                    p.stop()
+            label = f"{kind}: crash at step {n}"
+            listing = quarantine.list_items()
+            self.assertEqual(listing["damaged"], [], label)          # a crash never damages the manifest
+            original = self.folder if kind.startswith("folder") else self.lnk
+            in_place = original.exists()
+            stored = [i for i in listing["items"] if i["state"] == "intact"]
+            # The item is never lost: it is at its original place, or recorded and restorable.
+            self.assertTrue(in_place or len(stored) == 1, label)
+            self.assertFalse(in_place and stored, label)
+            for i in listing["items"]:
+                self.assertIn(i["state"], ("intact", "pending", "missing"), label)
+            if not crashed:
+                return n
+            n += 1
 
-            def counted(fn):
-                def inner(*a, **k):
-                    crash.step()
-                    return fn(*a, **k)
-                return inner
-            real_unlink = os.unlink
-            patches = [mock.patch.object(quarantine.os, "remove", counted(os.remove)),
-                       mock.patch.object(quarantine.os, "replace", counted(os.replace)),
-                       mock.patch.object(safety.os, "rename", counted(os.rename)),
-                       mock.patch.object(shutil.os, "unlink", counted(real_unlink)),
-                       mock.patch.object(shutil.os, "rmdir", counted(os.rmdir))]
-            for p in patches:
+    def test_move_in_crash_points(self):
+        n = self.crash_sweep(lambda: None, lambda _: self.make_folder(), "folder move-in")
+        self.assertGreaterEqual(n - 1, 2)                 # record write, rename
+
+    def test_put_back_crash_points(self):
+        n = self.crash_sweep(lambda: self.make_folder()["id"], quarantine.restore, "folder put back")
+        self.assertGreaterEqual(n - 1, 3)                 # rename, backup, record write
+
+    def test_shortcut_delete_crash_points(self):
+        n = 1
+        while True:
+            for p in (quarantine.user_root(), self.lnk):
+                if p.is_dir():
+                    shutil.rmtree(p)
+                elif p.exists():
+                    p.unlink()
+            ident = self.make_shortcut()["id"]
+            crash = CrashAt(n)
+            ps = self.counted_patches(crash)
+            for p in ps:
                 p.start()
             try:
                 quarantine.purge(ident)
@@ -328,108 +572,19 @@ class QuarantineInterruptionTest(unittest.TestCase):
             except Crash:
                 crashed = True
             finally:
-                for p in patches:
+                for p in reversed(ps):
                     p.stop()
-            label = f"purge crash at step {n}"
-            item = self.listed(ident)
-            if item is not None:
-                if item["state"] == "intact":
-                    self.assertTrue(item["restorable"], label)       # nothing deleted yet
-                    stored = quarantine.user_root() / ident / "Vendor"
-                    self.assertEqual(len(list(stored.rglob("*.dat"))), 5, label)
-                else:
-                    self.assertEqual(item["state"], "purging", label)
-                    self.assertFalse(item["restorable"], label)       # never offered as Put back
-                    with self.assertRaises(PermissionError):
-                        quarantine.restore(ident)
-                quarantine.purge(ident)                               # a retry always finishes
-                self.assertIsNone(self.listed(ident), label)
-            root = quarantine.user_root()
-            self.assertEqual(sorted(p.name for p in root.iterdir() if p.name != quarantine.MANIFEST), [], label)
-            self.assertFalse(self.item.exists(), label)               # never put back by accident
+            listing = quarantine.list_items()
+            self.assertEqual(listing["damaged"], [])
+            item = next((i for i in listing["items"] if i["id"] == ident), None)
+            # Either untouched (still restorable) or gone with at most a "missing" record to forget.
+            self.assertTrue(item is None or item["state"] in ("intact", "missing"), f"step {n}: {item}")
+            if item and item["state"] == "missing":
+                quarantine.forget(ident)
             if not crashed:
                 break
             n += 1
-        self.assertGreater(n, 5)
-
-    def test_purge_deletes_the_stored_object_not_whatever_is_at_its_path(self):
-        """R4-03: the stored item is replaced by something else after it was checked."""
-        entry = self.make_entry()
-        stored = Path(entry["stored"])
-        imposter = self.home / "imposter"
-        imposter.mkdir()
-        (imposter / "keep.txt").write_text("mine")
-        real_check, calls = quarantine._checked_stored, []
-
-        def swap_after_check(root, e):
-            r = real_check(root, e)
-            calls.append(1)
-            if len(calls) == 2:                    # between the last check and the move
-                shutil.move(str(stored), str(self.home / "moved-away"))
-                shutil.move(str(imposter), str(stored))
-            return r
-        with mock.patch.object(quarantine, "_checked_stored", swap_after_check), self.assertRaises(OSError):
-            quarantine.purge(entry["id"])
-        self.assertEqual((stored / "keep.txt").read_text(), "mine")
-        self.assertEqual(len(list((self.home / "moved-away").rglob("*.dat"))), 5)
-
-    def test_partly_purged_item_is_never_offered_as_put_back(self):
-        """R4-05"""
-        entry = self.make_entry()
-        real_rmtree = shutil.rmtree
-
-        def half(path, *a, **k):
-            next(iter(sorted(Path(path).rglob("*.dat")))).unlink()
-            raise PermissionError("one file is in use")
-        with mock.patch.object(quarantine.shutil, "rmtree", half), self.assertRaises(PermissionError):
-            quarantine.purge(entry["id"])
-        item = self.listed(entry["id"])
-        self.assertEqual((item["state"], item["restorable"]), ("purging", False))
-        with self.assertRaises(PermissionError):
-            quarantine.restore(entry["id"])
-        with self.assertRaises(PermissionError):
-            quarantine.forget(entry["id"])
-        with mock.patch.object(quarantine.shutil, "rmtree", real_rmtree):
-            quarantine.purge(entry["id"])
-        self.assertIsNone(self.listed(entry["id"]))
-
-    def test_pending_and_missing_records_are_labelled_and_can_only_be_forgotten(self):
-        entry = self.make_entry()
-        quarantine.restore(entry["id"])
-        root = quarantine.user_root()
-        rec = dict(entry)
-        (root / entry["id"]).mkdir()
-        quarantine._save(root, [rec])                     # a record whose move never happened
-        self.assertEqual(self.listed(entry["id"])["state"], "pending")
-        with self.assertRaises(PermissionError):
-            quarantine.restore(entry["id"])
-        quarantine.forget(entry["id"])
-        self.assertIsNone(self.listed(entry["id"]))
-        self.assertTrue(self.item.exists())               # forgetting deletes nothing
-        entry = self.make_entry()
-        shutil.rmtree(entry["stored"])                    # removed outside Nestsweep
-        self.assertEqual(self.listed(entry["id"])["state"], "missing")
-        quarantine.forget(entry["id"])
-
-    def test_intact_items_cannot_be_forgotten(self):
-        entry = self.make_entry()
-        with self.assertRaises(PermissionError):
-            quarantine.forget(entry["id"])
-
-    def test_moved_but_unverified_keeps_the_record(self):
-        """R4-04: an item that left its place is never silently untracked."""
-        real = safety.move_by_handle
-
-        def moved_then_unverified(path, dest, expect=None, is_dir=False):
-            real(path, dest, expect, is_dir)
-            raise safety.MovedButUnverified(path, dest)
-        self.item.mkdir(parents=True)
-        with mock.patch.object(safety, "move_by_handle", moved_then_unverified), \
-                self.assertRaises(safety.MovedButUnverified):
-            quarantine.move_in(str(self.item), "Vendor", "folder")
-        items = quarantine.list_items()
-        self.assertEqual(len(items), 1)
-        self.assertEqual(items[0]["state"], "intact")
+        self.assertGreaterEqual(n, 3)
 
 
 if __name__ == "__main__":

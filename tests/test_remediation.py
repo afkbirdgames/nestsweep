@@ -391,10 +391,10 @@ class QuarantineTest(unittest.TestCase):
     def test_moved_aside_then_put_back_intact(self):
         e = quarantine.move_in(str(self.item), "Tool", "folder", 8)
         self.assertFalse(self.item.exists())
-        self.assertEqual([x["id"] for x in quarantine.list_items()], [e["id"]])
+        self.assertEqual([x["id"] for x in quarantine.list_items()["items"]], [e["id"]])
         quarantine.restore(e["id"])
         self.assertEqual((self.item / "presets" / "mine.json").read_text(), "precious")
-        self.assertEqual(quarantine.list_items(), [])
+        self.assertEqual(quarantine.list_items()["items"], [])
 
     def test_restore_never_overwrites(self):
         e = quarantine.move_in(str(self.item), "Tool", "folder")
@@ -403,12 +403,22 @@ class QuarantineTest(unittest.TestCase):
             quarantine.restore(e["id"])
 
     def test_purge_removes_only_its_own_slot(self):
-        e = quarantine.move_in(str(self.item), "Tool", "folder")
+        f = self.item / "presets" / "mine.json"
+        e = quarantine.move_in(str(f), "Tool", "shortcut", expect=list(safety.file_identity(str(f))))
         keep = quarantine.user_root() / "other.txt"
         keep.write_text("x")
         quarantine.purge(e["id"])
         self.assertFalse(Path(e["stored"]).exists())
         self.assertTrue(keep.exists())
+
+    def test_folders_are_never_purged(self):
+        """Round 6: recursive permanent deletion is not offered in 1.0.5."""
+        e = quarantine.move_in(str(self.item), "Tool", "folder")
+        with self.assertRaises(PermissionError):
+            quarantine.purge(e["id"])
+        self.assertEqual((Path(e["stored"]) / "presets" / "mine.json").read_text(), "precious")
+        item = quarantine.list_items()["items"][0]
+        self.assertEqual((item["restorable"], item["deletable"], item["showable"]), (True, False, True))
 
     def test_tampered_record_cant_point_outside(self):
         e = quarantine.move_in(str(self.item), "Tool", "folder")
@@ -1282,14 +1292,17 @@ class QuarantineRound3Test(unittest.TestCase):
         self.assertEqual(list(real.iterdir()), [])
 
     def test_interrupted_purge_keeps_the_item_listed(self):
-        """R3-05: a purge that stops part-way leaves the item where it was, still listed."""
-        e = quarantine.move_in(str(self.item), "Tool", "folder")
-        with mock.patch.object(quarantine.shutil, "rmtree", side_effect=PermissionError(32, "in use")), \
+        """R3-05: a purge that fails leaves the item where it was, intact and listed."""
+        f = self.item / "Tool.lnk"
+        f.write_bytes(b"L\0\0\0 shortcut")
+        e = quarantine.move_in(str(f), "Tool", "shortcut", expect=list(safety.file_identity(str(f))))
+        with mock.patch.object(quarantine, "_delete_file_bound", side_effect=PermissionError(32, "in use")), \
                 self.assertRaises(PermissionError):
             quarantine.purge(e["id"])
-        self.assertEqual([x["id"] for x in quarantine.list_items()], [e["id"]])
+        items = quarantine.list_items()["items"]
+        self.assertEqual([(x["id"], x["state"], x["restorable"]) for x in items], [(e["id"], "intact", True)])
         quarantine.purge(e["id"])                          # retry works
-        self.assertEqual(quarantine.list_items(), [])
+        self.assertEqual(quarantine.list_items()["items"], [])
 
     def test_pruning_only_ever_removes_the_records_own_slot(self):
         """R3-02: a stale record can't make Nestsweep remove a folder elsewhere."""

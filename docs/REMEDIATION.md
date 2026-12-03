@@ -17,16 +17,16 @@ was right, and they are corrected below. See "Round 2" for the re-audit's findin
 
 | ID | Finding (short) | Audit | Status (latest round) | Main changes |
 |---|---|---|---|---|
-| NS-01 | Updater accepts unsigned executables | Critical | **Fixed** in code; key provisioning and the one unsigned 1.0.4→1.0.5 hop **Need verification** | Ed25519 manifest; replay floor; redirects checked first; mandatory signing provenance (NEW-10) |
+| NS-01 | Updater accepts unsigned executables | Critical | **Fixed** in code; key provisioning and the one unsigned 1.0.4→1.0.5 hop **Need verification** | Ed25519 manifest; replay floor; redirects checked first; mandatory signing provenance (NEW-10); the 1.0.4→1.0.5 hop itself trusts GitHub HTTPS and the legacy checksum (v1.0.4 can't read the manifest) |
 | NS-02 | One elevation grants admin to the whole app | High | **Mitigated**; broker **Deferred** | No per-user/Store uninstall, and no self-update, while elevated; protected winget path; one instance per session |
 | NS-03 | Recommended Cleanup can delete working files | High | **Fixed** | Approved plan, identity re-checked on a handle that shuts out writers; registry fingerprints (NEW-08) |
 | NS-04 | Recycle Bin emptied by bulk selection | High | **Fixed** (bulk path); separate action **Mitigated** (NEW-09) | Separate operation; refuses if count or size changed; wording no longer promises exact contents |
-| NS-05 | Leftover deletion trusts inferred ownership | High | **Fixed** (files, shortcuts, tasks); **Mitigated** (registry, services) | Only the program's own registered Program Files folder can be pre-ticked (recoverable from quarantine); everything found by name is opt-in; moved through a handle to the reviewed object; tasks compared on their whole exported definition |
+| NS-05 | Leftover deletion trusts inferred ownership | High | **Fixed** (files, shortcuts, tasks); **Mitigated** (registry, services) | Only the program's own registered Program Files folder can be pre-ticked (recoverable from quarantine); everything found by name is opt-in; moved through a handle to the reviewed object; tasks compared on their whole exported definition; quarantine records durable and fail closed (round 6); permanent delete limited to single files bound to the checked object (folders **Restricted**) |
 | NS-06 | Sleep/Startup lose recovery state or misreport | High | **Fixed**; SCM APIs **Deferred** | Records before every change (Startup too); unreadable service never "restored"; start verified as running |
 | NS-07 | Driver approval narrower than the WUA package | High | **Mitigated + Restricted**; compatible IDs **Need verification** | Allowlist; exact revision; every instance listed (NEW-06); re-checked after backups |
 | NS-08 | Driver Restore can force onto several devices | High | **Restricted + Mitigated** | Fresh enumeration: target must be connected, no other device sharing its hardware ID |
 | NS-09 | Privileged recovery trusts weak state | High | **Fixed** (round 1 and 2 claims were inaccurate; see round 3) | Per-area trust checks; every archive and side record used by a restore must itself be admin-only; quarantine checks its own trust; own folder never hidden, unreadable owner refused |
-| NS-10 | No crash-safe commit or rollback for self-update | High | **Fixed** in code (round 5); the two-rename instant **Mitigated**; **Needs verification** on Windows (RELEASE-CHECKLIST D–G) | Durable state machine (staged → swapped → launched → committed) with one recovery rule run at every start; previous exe removed only after a confirmed healthy build; unhealthy build with no watcher restores the previous one; atomic rollback |
+| NS-10 | No crash-safe commit or rollback for self-update | High | **Fixed** in code (round 6 invariants); the two-rename instant **Mitigated** by a tested manual procedure; **Needs verification** (hard-reset matrix, RELEASE-CHECKLIST G) | Durable state machine; record kept until the previous exe is back or the new one passed its self-check; exe.old removed only after the self-check; rollback only under the instance lock; unknown watcher stays unknown; docs/RECOVERY.md from a broken shortcut |
 | NS-11 | CI can replace published binaries | High | **Fixed** in CI (round 1 claim was inaccurate); repo settings needed | Tag builds only ever *create* a draft; no uploads into an existing release (NEW-04) |
 | NS-12 | Mandatory update is UI-only and fails open | Medium | **Fixed** | Backend gate; failed checks retried after a minute; persistent "Check again" (NEW-07) |
 | NS-13 | WinGet installs a different version than reviewed | Medium | **Fixed** (round 1 claim was inaccurate); post-check **Deferred** | Version *and* source required; failed scans and duplicate IDs rejected |
@@ -495,7 +495,7 @@ step rather than by checking that individual safeguards exist.
 
 ### Release blockers
 
-None are known in the code. These must all be true before v1.0.5 is published (they are sections
+*(Superseded by round 6: Codex's review of `126f10e` reproduced five blockers, listed there.)* None are known in the code. These must all be true before v1.0.5 is published (they are sections
 A, B and I of [RELEASE-CHECKLIST.md](RELEASE-CHECKLIST.md)):
 
 1. Codex has independently verified the candidate commit, and found nothing new at release-blocker level.
@@ -558,3 +558,117 @@ Elsewhere:
 
 The round-4 tests that asserted source text were replaced by behaviour tests where the behaviour
 can be run off Windows.
+
+## Round 6: smaller and demonstrably safe (response to the review of `126f10e`)
+
+Codex ran `126f10e` on Windows x64 (build 26300). Of 233 tests, 221 passed, 7 were skipped and 0
+failed. It also reproduced five release blockers. Each was checked against the code and confirmed
+before it was fixed; the shortcut identity mismatch I found independently while reading the code.
+This round **reduces** what v1.0.5 does instead of adding more mechanisms. The changes are held to
+seven invariants:
+
+| # | Invariant | Where it is enforced | Proven by |
+|---|---|---|---|
+| 1 | Update recovery records are kept until the working exe is restored or the replacement is confirmed healthy | `install` clears the record after a failed swap only if `Nestsweep.exe` is back and `.old` is gone. `recover` clears it only for the previous version at the main path, or for a self-checked build. `rollback` clears it only once the previous exe is at the main path, recognised by the new exe's SHA-256 now stored in the record | `test_failed_swap_and_failed_undo_keep_the_record`, `test_rollback_never_takes_the_new_build_for_the_previous_one`, `test_finish_keeps_the_record_if_the_old_copy_cant_be_removed`, crash sweeps |
+| 2 | A previous working exe is never retired before health verification | Only `Api.app_ready`, after `self_check()`, removes `.old` (`recover(healthy=True)`, `retire_legacy_old`). `install` removes nothing. If a `.old` or `.failed` is present it refuses, and says to move it to another folder | `test_install_never_retires_a_fallback`, `test_watcher_commits_after_a_valid_acknowledgement` (preflight keeps `.old`), R4-02 test |
+| 3 | No destructive rollback without the exclusive lock | `rollback` requires the instance lock. If it can't get it, it moves nothing, keeps the record and returns `False` (the watcher reports `pending`). The self-restore from `.old` also needs the lock | `test_rollback_needs_the_instance_lock`, `test_starting_exe_old_directly_restores_the_name` |
+| 4 | Unknown process state stays unknown | The 24-hour expiry is removed: only a verified "gone" counts. An install refuses before any change if Nestsweep can't read its own process identity | `test_unknown_watcher_stays_unknown_however_long_ago`, `test_unreadable_own_identity_refuses_before_any_change` |
+| 5 | Never quarantine what can't be identified and restored | Two-part (volume, index) identities compare the object for files too, which fixes shortcuts and keeps existing records working. Move-in needs a file system with stable file IDs (NTFS/ReFS) | `QuarantineShortcutTest` (a real `.lnk` on Windows), `test_existing_two_part_records_still_work`, `test_unstable_file_ids_refuse_the_move` |
+| 6 | Permanent deletion only of the exact approved object | Delete for good is limited to single files and shortcuts. On Windows the delete is set on a handle whose location and identity were checked (`safety.delete_inside`). Folders are refused | `test_shortcut_delete_for_good`, `test_open_file_blocks_delete_and_nothing_changes`, `test_folders_are_not_deleted_permanently`, shortcut delete crash sweep |
+| 7 | A damaged manifest is never overwritten or treated as empty | `_load` returns empty only when no manifest exists. An unreadable or malformed one raises `QuarantineDamaged`: every change is refused and the page shows the problem. `_save` flushes to disk before replacing and keeps `manifest.json.bak` | `QuarantineManifestTest` (truncated manifest, backup, flush-before-replace ordering), the move-in and put-back crash sweeps |
+
+### Codex round-5 blockers
+
+| # | Blocker | Status | Change |
+|---|---|---|---|
+| 1 | Swap and recovery can strand the working copy | **Fixed** (failed swap, undo, interrupted recovery); early crash with no watcher **Mitigated** by a manual procedure | Record kept unless the working copy is back (invariant 1). Stray downloads from before the record are removed at the next install. A build that fails before Python can run Nestsweep's code, with the watcher gone, can't recover itself. [RECOVERY.md](RECOVERY.md) is the procedure, starting from the broken shortcut (checklist G2, G7, G8) |
+| 2 | Fallback retention has unsafe paths | **Fixed** | Legacy retirement only after the self-check (invariant 2). No time-based "gone" (invariant 4). Rollback stops cleanly without the lock (invariant 3). The record is kept if cleanup fails |
+| 3 | Shortcuts stuck; staged purge not bound to the object | **Fixed / Restricted** | Identity comparison fixed and compatible with existing records. Purge never makes a record irreversible: a file delete is a single handle operation, and folders aren't purged at all |
+| 4 | Quarantine can lose its recovery index | **Fixed** | Fail closed on unreadable manifests, flushed writes, `.bak` kept. Record-before-move and record-after-delete ordering, crash-tested |
+| 5 | The candidate can't meet the gate | **Partly fixed; maintainer action needed** | `TaskBackupTest` now reads the reviewed digest the way `find_leftovers` does. It checks that a changed task is refused and kept, and that a re-reviewed one is exported and removed. `PUBLIC_KEYS` is still empty: only the maintainer can generate the production key, so the release candidate is the next commit, the one that adds it |
+
+Round-5 items marked partial: **R4-01** fixed (blocker 1). **R4-02** fixed (blocker 2). **R4-03**
+resolved by restriction: there is no staged purge any more. **R4-04**: the location Windows reports is
+now saved in the record (`where`) and shown. **R4-05**: state now checks identity, so an item that
+isn't the one moved in shows as "changed" rather than "intact". Shortcuts can no longer get stuck.
+**Process liveness**: the description is now accurate (invariant 4).
+
+### Functionality restricted or removed for this release
+
+| What | Before | v1.0.5 now | Why |
+|---|---|---|---|
+| Delete for good, quarantined **folders** | Offered (staged recursive delete) | **Removed.** Put back, or **Show in folder** to delete it in Explorer; then **Forget** the record | A recursive delete can't yet be bound to exactly the reviewed objects without substantial new code |
+| Delete for good, quarantined files and shortcuts | Staged move, then delete by path | Single delete on a checked handle | Binds the delete to the object |
+| Quarantine when its records can't be read | Treated as empty and overwritten | **All quarantine changes refused** until repaired (RECOVERY.md) | Invariant 7 |
+| Quarantine on file systems without stable file IDs (FAT, exFAT) | Allowed | **Refused** (item left in place) | Invariant 5 |
+| In-app update when a `Nestsweep.exe.old` / `.failed` is present | `.old` deleted by install (legacy) | **Refused** with "move it to another folder". A published 1.0.3/1.0.4 `.old` is still removed, after the self-check | Invariant 2 |
+| In-app update when the watcher's state can't be read | Finished after 24 hours | **Waits** (a restart makes the state readable); RECOVERY.md | Invariant 4 |
+| In-app update if Nestsweep can't read its own process identity | Proceeded | **Refused** before any change (download manually) | Invariant 4 |
+| Automatic recovery from a new build that crashes before Python starts, with no watcher | Claimed (checklist G3) | **Manual** (RECOVERY.md, checklist G8) | Not reachable by code that can't run |
+
+### Release blockers
+
+1. `PUBLIC_KEYS` holds the production key in the exact candidate commit (maintainer: one-time keygen).
+2. Codex verifies the candidate; the full Windows suite passes in a disposable VM with the complete lockfile (checklist A1).
+3. Every row of RELEASE-CHECKLIST A–J passes on Windows 10 and Windows 11. That includes the real
+   hard-reset matrix (G), with RECOVERY.md followed as written from a broken shortcut.
+4. Repository settings (immutability, tag ruleset, 2FA) and the maintainer's provenance confirmation (NS-18).
+
+No code-level blocker is known after this round. That is a claim for Codex and the Windows gates
+to test, not a result.
+
+### Acceptable documented limitations
+
+- **Two-rename instant.** A power cut between the two renames breaks the shortcut until RECOVERY.md
+  row 1 is followed. Accepted only once G2 shows a standard user can follow it.
+- **Early crash with no watcher.** A new build that crashes before Python starts, after the
+  watcher has died, needs RECOVERY.md row 2.
+- **One unfinished update per Windows user.** It blocks in-app updates from other copies until it
+  is resolved, and the message names the install. An unreadable watcher waits until a restart.
+- **Unexplained `.old` / `.failed`.** These block in-app updates until the user moves them to
+  another folder. The message says so and never suggests deleting them.
+- **Registry.** Empty registry keys remain after Cleanup, and there is a per-value compare/delete
+  window.
+- **Conservative refusals.** Ambiguous tasks, unconfirmed Store removal, and "changed" or
+  "unverifiable" quarantine items are left alone.
+- **Uninstaller registry leftovers.** Keys are exported and then deleted, with a small gap
+  between the export and the delete.
+- **Durability of renames.** Executable renames aren't write-through (CPython's `os.replace`).
+  Their durability across power loss is what G establishes, for the configurations tested.
+- **Deferred earlier, unchanged.** The NS-02 broker, the NS-06 SCM APIs and the NS-13 post-check.
+
+### Future hardening (not prerequisites)
+
+A separate launcher (closes the two-rename instant); per-install update records; handle-based
+recursive delete, to bring back folder purge; Authenticode signing; snapshot-bound uninstaller
+registry removal.
+
+### Test evidence for this round
+
+- **Linux (this environment):** 255 tests run, 13 skipped. The failing set is identical to the
+  round-4 baseline: 11 tests that need real Windows (Codex's Windows runs of `f009201` and
+  `126f10e` had no failures).
+- **Interruption sweeps:**
+  - updates: 7 crash points on the success path and 9 on the failure path, plus runs with an
+    unhealthy new build; a missing `Nestsweep.exe` after a crash is repaired the way RECOVERY.md
+    says;
+  - quarantine: 2 move-in, 3 put-back and 3 shortcut-delete points (a first move-in has no previous manifest to back up).
+- **Negative controls:** each Codex-reproduced defect was reintroduced on a scratch copy, and the
+  suite caught every one:
+  - failed swap+undo clearing the record;
+  - install retiring a legacy `.old`;
+  - rollback ignoring a lock failure;
+  - unknown treated as gone;
+  - the shortcut 2-vs-4 identity mismatch;
+  - a damaged manifest read as empty;
+  - an unflushed manifest;
+  - folder purge re-enabled.
+- **On Windows:**
+  - the quarantine sweeps count the native handle rename (`SetFileInformationByHandle`) and the
+    handle delete;
+  - the shortcut tests create a real `.lnk`;
+  - a held handle without delete sharing is tested for real.
+
+  These still need Codex's run.
+- **Not established by these tests:** power-loss behaviour of NTFS, SQLite or the renames;
+  packaged-exe restart; real lock contention. Those are checklist C, F and G.

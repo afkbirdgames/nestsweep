@@ -27,7 +27,8 @@ can't change a published release.
 ## Each release
 
 1. Bump `nestsweep/__init__.py` and `version_info.txt` (CI refuses a mismatch with the tag).
-2. Merge to `main` once every line of docs/RELEASE-CHECKLIST.md up to section H passes for that exact commit.
+2. Merge to `main` once docs/RELEASE-CHECKLIST.md sections A–I pass for that exact commit (test releases use a
+   separate test key and a public test feed, never the production key).
 3. Tag it:
    ```powershell
    git tag v1.0.5
@@ -56,7 +57,7 @@ can't change a published release.
    `Nestsweep.exe.sha256` and `Nestsweep.release.json` (`gh release view v1.0.5 --json assets`).
    Immutability then locks the release, so nothing can be added afterwards.
 9. Check: `py -3.11 tools/release_sign.py verify --manifest Nestsweep.release.json --exe Nestsweep.exe`,
-   then update a VM running the previous version.
+   then run checklist section K straight away (real v1.0.4 and v1.0.3 on fresh VMs).
 
 ## If something goes wrong
 

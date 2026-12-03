@@ -334,7 +334,21 @@ class DriverMatchTest(unittest.TestCase):
 
 @unittest.skipUnless(os.name == "nt" and os.environ.get("GITHUB_ACTIONS"), "registers a scheduled task; runs in CI")
 class TaskBackupTest(unittest.TestCase):
-    def test_task_is_exported_before_it_is_removed(self):
+    """Real Task Scheduler: a task is exported, and removed only while its definition still has the
+    digest that was reviewed (read the same way find_leftovers reads it)."""
+    def reviewed_digest(self, name):
+        rows = [t for t in common.powershell_json(un._TASK_READ) if t.get("Name") == name and t.get("Path") == "\\"]
+        self.assertEqual(len(rows), 1)
+        return rows[0]["Digest"]
+
+    def leftover(self, name, digest):
+        return un.Leftover("task", "\\" + name, {"path": "\\", "name": name, "digest": digest})
+
+    def exists(self, name):
+        return bool(common.powershell("if (Get-ScheduledTask -TaskPath '\\' -TaskName $env:NS_NAME"
+                                      " -ErrorAction SilentlyContinue) { 'yes' }", args={"name": name}).strip())
+
+    def test_task_is_exported_before_it_is_removed_and_a_changed_task_is_refused(self):
         name = "NestsweepSelfTest" + hashlib.sha1(os.urandom(8)).hexdigest()[:6]
         try:
             common.powershell("$a = New-ScheduledTaskAction -Execute 'cmd.exe' -Argument '/c exit';"
@@ -344,13 +358,24 @@ class TaskBackupTest(unittest.TestCase):
             self.skipTest(f"couldn't register a test task: {e}")
         before = set(common.BACKUP_DIR.glob("*.xml"))
         try:
-            stats = un.remove_leftovers([un.Leftover("task", "\\" + name, {"path": "\\", "name": name})])
+            reviewed = self.reviewed_digest(name)
+            # Changed after review: a second action is added. Removal must refuse and keep the task.
+            common.powershell("$a = @((New-ScheduledTaskAction -Execute 'cmd.exe' -Argument '/c exit'),"
+                              " (New-ScheduledTaskAction -Execute 'cmd.exe' -Argument '/c rem changed'));"
+                              " Set-ScheduledTask -TaskPath '\\' -TaskName $env:NS_NAME -Action $a | Out-Null",
+                              args={"name": name}, strict=True)
+            stats = un.remove_leftovers([self.leftover(name, reviewed)])
+            self.assertTrue(stats["errors"])
+            self.assertTrue(self.exists(name))
+            # Reviewed again: now it is removed, after its export.
+            stats = un.remove_leftovers([self.leftover(name, self.reviewed_digest(name))])
             self.assertEqual(stats["errors"], [])
+            self.assertFalse(self.exists(name))
             new = [p for p in set(common.BACKUP_DIR.glob("*.xml")) - before if name in p.name]
             self.assertEqual(len(new), 1)
-            self.assertIn("cmd.exe", new[0].read_text(encoding="utf-16"))
+            self.assertIn("rem changed", new[0].read_text(encoding="utf-16"))
         finally:
-            try:          # normally already gone: remove_leftovers removed it
+            try:
                 common.powershell("Unregister-ScheduledTask -TaskPath '\\' -TaskName $env:NS_NAME -Confirm:$false"
                                   " -ErrorAction SilentlyContinue", args={"name": name})
             except RuntimeError:

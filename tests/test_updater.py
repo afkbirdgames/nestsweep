@@ -149,7 +149,8 @@ class InstallTest(KeyedTest):
         self.cur = self.tmp / "Nestsweep.exe"
         self.cur.write_bytes(b"MZ old version")
         patches = [mock.patch.object(common, "FROZEN", True), mock.patch.object(updater.sys, "executable", str(self.cur)),
-                   mock.patch.object(updater, "_signer", lambda p: ("NotSigned", ""))]
+                   mock.patch.object(updater, "_signer", lambda p: ("NotSigned", "")),
+                   mock.patch.object(common, "process_created", return_value=1)]
         for p in patches:
             p.start()
             self.addCleanup(p.stop)
@@ -240,7 +241,9 @@ class HealthAndRollbackTest(unittest.TestCase):
         self.assertTrue(self.old.exists())
         self.assertEqual(st.get("update_pending")["phase"], "committed")
         with mock.patch.object(common, "process_state", return_value="gone"):
-            self.assertIsNone(updater.recover(st, healthy=False, exe=str(self.cur)))
+            self.assertIsNotNone(updater.recover(st, healthy=False, exe=str(self.cur)))   # invariant 2
+            self.assertTrue(self.old.exists())
+            self.assertIsNone(updater.recover(st, healthy=True, exe=str(self.cur)))
         self.assertFalse(self.old.exists())
         self.assertIsNone(st.get("update_pending"))
 
@@ -257,13 +260,43 @@ class HealthAndRollbackTest(unittest.TestCase):
         self.assertFalse(self.old.exists())
         self.assertEqual(self.cur.read_bytes(), b"new")
 
-    def test_unreadable_watcher_is_waited_for_a_day(self):
+    def test_unknown_watcher_stays_unknown_however_long_ago(self):
+        """Invariant 4: elapsed time never turns "unknown" into "gone"."""
         st = updater.State({"update_pending": dict(self.pending)})
         with mock.patch.object(common, "process_state", return_value="unknown"):
-            self.assertIsNotNone(updater.recover(st, healthy=True, exe=str(self.cur), now=lambda: 100.0 + 3600))
-            self.assertIsNone(updater.recover(st, healthy=True, exe=str(self.cur),
-                                              now=lambda: 100.0 + updater.UNKNOWN_WATCHER_GRACE + 1))
-        self.assertFalse(self.old.exists())
+            for later in (3600.0, 10 * 365 * 86400.0):
+                self.assertIsNotNone(updater.recover(st, healthy=True, exe=str(self.cur), now=lambda: 100.0 + later))
+                self.assertFalse(updater.recover_unhealthy(st, exe=str(self.cur), launch=False,
+                                                           now=lambda: 100.0 + later))
+        self.assertEqual((self.cur.read_bytes(), self.old.read_bytes()), (b"new", b"old"))
+        self.assertIsNotNone(st.get("update_pending"))
+
+    def test_rollback_needs_the_instance_lock(self):
+        """Invariant 3: no lock, no file moved, record kept."""
+        st = updater.State({"update_pending": dict(self.pending)})
+        with mock.patch.object(common, "acquire_instance_lock", return_value=False), \
+                mock.patch.object(updater, "relaunch") as relaunch:
+            self.assertFalse(updater.rollback(dict(self.pending), None, st))
+            self.assertEqual(updater.watch_new_version(None, st, timeout=0, sleep=lambda s: None,
+                                                       pending=dict(self.pending)), "pending")
+        relaunch.assert_not_called()
+        self.assertEqual((self.cur.read_bytes(), self.old.read_bytes()), (b"new", b"old"))
+        self.assertIsNotNone(st.get("update_pending"))
+
+    def test_rollback_never_takes_the_new_build_for_the_previous_one(self):
+        """Invariant 1: exe.old gone and the new build at the main path is not "restored"."""
+        self.old.unlink()
+        rec = dict(self.pending, sha256=hashlib.sha256(b"new").hexdigest())
+        st = updater.State({"update_pending": rec})
+        self.assertFalse(updater.rollback(dict(rec), None, st, launch=False))
+        self.assertIsNotNone(st.get("update_pending"))
+
+    def test_finish_keeps_the_record_if_the_old_copy_cant_be_removed(self):
+        st = updater.State({"update_pending": dict(self.pending)})
+        with mock.patch.object(common, "process_state", return_value="gone"), \
+                mock.patch.object(Path, "unlink", side_effect=PermissionError("in use")):
+            self.assertIsNotNone(updater.recover(st, healthy=True, exe=str(self.cur)))
+        self.assertIsNotNone(st.get("update_pending"))
 
     def test_unhealthy_new_build_without_a_watcher_puts_the_previous_one_back(self):
         st = updater.State({"update_pending": dict(self.pending)})
@@ -315,7 +348,9 @@ class HealthAndRollbackTest(unittest.TestCase):
             updater.rollback(dict(self.pending), None, st, launch=False)
         self.assertEqual(self.cur.read_bytes(), b"old")
         self.assertEqual(updater.failed_path(self.cur).read_bytes(), b"new")
-        updater.recover(updater.State({}), exe=str(self.cur))          # no transaction: the moved-aside build goes
+        updater.recover(updater.State({}), exe=str(self.cur))          # not self-checked yet: kept
+        self.assertTrue(updater.failed_path(self.cur).exists())
+        updater.recover(updater.State({}), healthy=True, exe=str(self.cur))   # no transaction: the moved-aside build goes
         self.assertFalse(updater.failed_path(self.cur).exists())
 
     def test_new_copy_exiting_early_rolls_back_without_waiting(self):
@@ -391,7 +426,8 @@ class TransactionTest(KeyedTest):
         self.cur.write_bytes(b"MZ old")
         for p in (mock.patch.object(common, "FROZEN", True), mock.patch.object(updater.sys, "executable", str(self.cur)),
                   mock.patch.object(updater, "_signer", lambda p: ("NotSigned", "")),
-                  mock.patch.object(updater, "_get", return_value=EXE)):
+                  mock.patch.object(updater, "_get", return_value=EXE),
+                  mock.patch.object(common, "process_created", return_value=1)):
             p.start()
             self.addCleanup(p.stop)
         self.info = {"available": True, "verified": True, "latest": "1.2.0", "sha256": SHA, "size": len(EXE),
@@ -415,6 +451,65 @@ class TransactionTest(KeyedTest):
             updater.install(self.info, state=st)
         self.assertIsNone(st.get("update_pending"))
         self.assertEqual(self.cur.read_bytes(), b"MZ old")
+
+    def test_failed_swap_and_failed_undo_keep_the_record(self):
+        """Codex round 5, blocker 1: the second rename and its undo both fail; the working copy is
+        stranded at exe.old, so the record must stay for recovery."""
+        st = updater.State({})
+        real = os.replace
+        calls = []
+
+        def replace(a, b):
+            calls.append((a, b))
+            if len(calls) == 1:
+                return real(a, b)                 # exe -> exe.old succeeds
+            raise PermissionError("blocked")      # download -> exe, and the undo, fail
+        with mock.patch.object(updater.os, "replace", replace), self.assertRaises(OSError):
+            updater.install(self.info, state=st)
+        self.assertFalse(self.cur.exists())
+        self.assertEqual(updater.old_path(self.cur).read_bytes(), b"MZ old")
+        rec = st.get("update_pending")
+        self.assertIsNotNone(rec)
+        # exe.old, started, puts itself back (while holding the lock) and only then clears the record.
+        with mock.patch.object(common, "instance_lock_handle", return_value=1):
+            self.assertIsNone(updater.recover(st, healthy=True, exe=str(updater.old_path(self.cur)),
+                                              version=rec["from"]))
+        self.assertEqual(self.cur.read_bytes(), b"MZ old")
+        self.assertIsNone(st.get("update_pending"))
+
+    def test_install_never_retires_a_fallback(self):
+        """Codex round 5, blocker 2: even a published legacy exe.old is kept by install."""
+        old = updater.old_path(self.cur)
+        old.write_bytes(b"MZ legacy")
+        st = updater.State({})
+        with mock.patch.object(updater, "LEGACY_OLD_SHA256", {hashlib.sha256(b"MZ legacy").hexdigest()}), \
+                self.assertRaises(RuntimeError) as e:
+            updater.install(self.info, state=st)
+        self.assertEqual(old.read_bytes(), b"MZ legacy")
+        self.assertIn("Move it to another folder", str(e.exception))
+
+    def test_unreadable_own_identity_refuses_before_any_change(self):
+        st = updater.State({})
+        with mock.patch.object(common, "process_created", return_value=None), self.assertRaises(RuntimeError):
+            updater.install(self.info, state=st)
+        self.assertIsNone(st.get("update_pending"))
+        self.assertEqual(self.cur.read_bytes(), b"MZ old")
+
+    def test_unusable_record_is_kept_and_blocks_cleanly(self):
+        st = updater.State({"update_pending": {"phase": "swapped"}})      # no txn, exe or old
+        updater.old_path(self.cur).write_bytes(b"MZ previous")
+        with self.assertRaises(RuntimeError):
+            updater.install(self.info, state=st)
+        self.assertEqual(st.get("update_pending"), {"phase": "swapped"})
+        self.assertIsNotNone(updater.recover(st, healthy=True, exe=str(self.cur)))   # a fallback exists: kept
+        updater.old_path(self.cur).unlink()
+        self.assertIsNone(updater.recover(st, healthy=True, exe=str(self.cur)))      # nothing to restore: cleared
+
+    def test_stray_downloads_are_removed_before_a_new_install(self):
+        stray = self.tmp / ".nestsweep-update-abc.exe"
+        stray.write_bytes(b"partial")
+        updater.install(self.info, state=updater.State({}))
+        self.assertFalse(stray.exists())
 
     def test_no_in_app_update_while_elevated(self):
         with mock.patch.object(common, "is_admin", return_value=True), self.assertRaises(PermissionError):

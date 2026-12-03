@@ -529,26 +529,30 @@
           </tbody></table>
         ${rows.length ? "" : `<div class="empty" style="padding:40px"><p>No programs match “${esc(un.q)}”.</p></div>`}
       </div>
+      ${(un.qdamaged || []).length ? `<div class="note" style="margin-top:14px">${I.alert}<div><b>Quarantine records can't be read.</b> ${un.qdamaged.map(esc).join("<br>")} Leftovers can't be moved into quarantine until this is fixed; see “If Nestsweep won't start or update” on its GitHub page.</div></div>` : ""}
       ${(un.quarantine || []).length ? `<div class="panel" style="margin-top:14px">
         <div class="panel-head"><h2>Removed leftovers</h2><span class="sub">Kept so you can put them back. ${size(un.quarantine.reduce((a, q) => a + (q.size || 0), 0))}</span></div>
         <div class="list">${un.quarantine.map((q) => `<div class="row">
-          <span class="chip">${esc(q.kind)}</span><span class="cell"><span class="name">${esc(q.original)}</span><span class="meta">${esc(q.program)} · removed ${esc(q.time)}${QSTATE[q.state] ? ` · <span class="warn-text">${QSTATE[q.state]}</span>` : ""}</span></span>
-          ${q.restorable ? `<button class="btn sm" data-qrestore="${esc(q.id)}">${I.restore}Put back</button>
-          <button class="btn sm ghost" data-qpurge="${esc(q.id)}">${I.trash}Delete for good</button>`
-          : q.state === "purging" ? `<button class="btn sm ghost" data-qpurge="${esc(q.id)}">${I.trash}Finish deleting</button>`
-          : `<button class="btn sm ghost" data-qforget="${esc(q.id)}">Forget</button>`}</div>`).join("")}</div></div>` : ""}
+          <span class="chip">${esc(q.kind)}</span><span class="cell"><span class="name">${esc(q.original)}</span><span class="meta">${esc(q.program)} · removed ${esc(q.time)}${QSTATE[q.state] ? ` · <span class="warn-text">${QSTATE[q.state]}</span>` : ""}${q.where ? ` · Windows reported it at ${esc(q.where)}` : ""}</span></span>
+          ${q.restorable ? `<button class="btn sm" data-qrestore="${esc(q.id)}">${I.restore}Put back</button>` : ""}
+          ${q.deletable ? `<button class="btn sm ghost" data-qpurge="${esc(q.id)}">${I.trash}Delete for good</button>` : ""}
+          ${q.showable ? `<button class="btn sm ghost" data-qshow="${esc(q.id)}">${I.folder}Show in folder</button>` : ""}
+          ${q.forgettable ? `<button class="btn sm ghost" data-qforget="${esc(q.id)}">Forget</button>` : ""}</div>`).join("")}</div></div>` : ""}
       ${selbar(un.picked.size, "program", `<button class="btn danger" data-act="un-remove" ${S.busy.uninstaller ? "disabled" : ""}>${I.trash}Uninstall</button>`)}`;
   }
 
   async function unScan() {
     S.un.items = await work("uninstaller", "Listing installed programs", () => call("un_scan"));
-    try { S.un.quarantine = await call("qu_list"); } catch (e) { S.un.quarantine = []; }
+    try { const q = await call("qu_list"); S.un.quarantine = q.items || []; S.un.qdamaged = q.damaged || []; }
+    catch (e) { S.un.quarantine = []; S.un.qdamaged = [String(e && e.message || e)]; }
     S.un.picked.clear();
     setStatus(`${plural(S.un.items.length, "program")} installed.`);
   }
 
   const QSTATE = {
     purging: "Deleting it didn't finish. Parts of it may already be gone, so it can't be put back.",
+    changed: "What's in quarantine now isn't the item that was moved in, so Nestsweep won't touch it.",
+    unverifiable: "This record can't be checked against the item, so Nestsweep won't touch it.",
     pending: "It was never moved: it's still at its original location.",
     missing: "It's no longer in quarantine (removed outside Nestsweep).",
   };
@@ -562,13 +566,8 @@
   }
   async function quPurge(id) {
     const q = (S.un.quarantine || []).find((x) => x.id === id);
-    if (!q) return;
-    const ok = q.state === "purging"
-      ? await modal({ title: "Finish deleting this?", danger: true, confirm: "Finish deleting", cancel: "Not now",
-        body: `<p>Deleting ${esc(q.original)} started earlier but didn't finish. What is left of it will be deleted permanently.</p>` })
-      : await modal({ title: "Delete this for good?", danger: true, confirm: "Delete permanently", cancel: "Keep it",
-        body: `<p>${esc(q.original)} (${size(q.size || 0)}) will be deleted permanently and can't be put back.</p>` });
-    if (!ok) return;
+    if (!q || !(await modal({ title: "Delete this for good?", danger: true, confirm: "Delete permanently", cancel: "Keep it",
+      body: `<p>${esc(q.original)} (${size(q.size || 0)}) will be deleted permanently and can't be put back.</p>` }))) return;
     try { await work("uninstaller", "Deleting", () => call("qu_purge", id)); } finally { unScan(); }
   }
   async function quForget(id) {
@@ -1013,6 +1012,7 @@
     if ((x = el("[data-url]"))) { try { await call("open_url", x.dataset.url); } catch (err) { /* ignore */ } return; }
     if ((x = el("[data-kind]"))) { S.sm.kind = x.dataset.kind; return rerender(); }
     if ((x = el("[data-qrestore]"))) { try { await quRestore(x.dataset.qrestore); } catch (err) { /* reported */ } return; }
+    if ((x = el("[data-qshow]"))) { try { await call("qu_show", x.dataset.qshow); } catch (err) { /* reported */ } return; }
     if ((x = el("[data-qforget]"))) { try { await quForget(x.dataset.qforget); } catch (err) { /* reported */ } return; }
     if ((x = el("[data-qpurge]"))) { if (updateBlocks("qu-purge")) return showUpdate(); try { await quPurge(x.dataset.qpurge); } catch (err) { /* reported */ } return; }
     if ((x = el("[data-expand]"))) { e.stopPropagation(); S.po.open = S.po.open === x.dataset.expand ? null : x.dataset.expand; return rerender(); }

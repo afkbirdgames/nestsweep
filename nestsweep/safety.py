@@ -339,11 +339,26 @@ def file_identity(path: str, is_dir: bool = False) -> tuple[int, int, int, int]:
 
 def same_identity(expected, got, is_dir: bool) -> bool:
     """Files must be byte-for-byte the scanned version (same object, size and last-write time).
-    For folders only the object counts: deleting their contents changes their last-write time."""
+    For folders only the object counts: deleting their contents changes their last-write time.
+    A two-part identity (volume, file index), as quarantine records hold, names the object alone
+    and is compared that way for files too."""
     if expected is None or got is None:
         return False
     expected, got = tuple(expected), tuple(got)
-    return expected[:2] == got[:2] if is_dir else expected == got
+    if len(expected) == 2 or is_dir:
+        return len(got) >= 2 and expected[:2] == got[:2]
+    return expected == got
+
+
+def stable_file_ids(path: str) -> bool:
+    """Does the file system holding `path` keep a file's ID when it is renamed (NTFS, ReFS)?
+    FAT and exFAT IDs change on rename, so a moved item couldn't be recognised afterwards."""
+    if os.name != "nt":
+        return True
+    root = os.path.splitdrive(os.path.abspath(path))[0] + "\\"
+    name = ctypes.create_unicode_buffer(64)
+    ok = ctypes.windll.kernel32.GetVolumeInformationW(ctypes.c_wchar_p(root), None, 0, None, None, None, name, 64)
+    return bool(ok) and name.value.upper() in ("NTFS", "REFS")
 
 
 def move_by_handle(path: str, dest: str, expect=None, is_dir: bool = False) -> tuple:

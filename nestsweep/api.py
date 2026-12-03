@@ -18,6 +18,7 @@ import functools
 import json
 import os
 import shutil
+import subprocess
 import threading
 import time
 import traceback
@@ -381,6 +382,13 @@ class Api:
     @_changes(recovery=True)
     def qu_forget(self, entry_id: str):
         quarantine.forget(entry_id)            # drops a record whose item is no longer stored; deletes nothing
+        return True
+
+    @_endpoint
+    def qu_show(self, entry_id: str):
+        """Open Explorer with the quarantined item selected (read-only: nothing is changed)."""
+        path = quarantine.location(entry_id)
+        subprocess.Popen(["explorer.exe", "/select,", path])
         return True
 
     # ------------------------------------------------------------- performance (sleep mode)

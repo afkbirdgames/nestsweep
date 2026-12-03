@@ -3,7 +3,9 @@
 Instead of deleting a leftover folder or shortcut, Nestsweep moves it into a quarantine folder on
 the same drive (a rename through a handle to the reviewed object: instant, nothing copied, nothing
 half-deleted, nothing swapped in between) and records where it came from. The user can put it back
-from the Uninstaller page, or delete it for good when they're sure.
+from the Uninstaller page. A quarantined shortcut or file can also be deleted for good; a
+quarantined folder can't be (in 1.0.5): permanently deleting a whole folder tree can't yet be
+bound to exactly the reviewed objects, so the user deletes it from Explorer ("Show in folder").
 
   per-user items (inside the signed-in user's profile)  ->  %LOCALAPPDATA%\\Nestsweep\\Quarantine
   everything else (Program Files, ProgramData, ...)     ->  %ProgramData%\\Nestsweep\\Quarantine
@@ -17,12 +19,19 @@ that is held open and checked to have no junction or link on its path. The machi
 verifiably administrators-only.
 
 Each record is in exactly one state, shown as such:
-  intact    the item sits in its slot, unchanged: Put back or Delete for good
-  purging   Delete for good has started; the item is moved to a staging name and deleted there.
-            Never offered as Put back (parts of it may already be gone): Finish deleting
-  pending   the record was written but the move never happened (the item is still where it was):
-            Forget (drops the record only)
-  missing   the stored item is gone for some other reason: Forget
+  intact        the item sits in its slot and is the object moved in: Put back (and, for a file
+                or shortcut, Delete for good)
+  changed       something sits in the slot but isn't the object moved in: nothing but Show in folder
+  unverifiable  an old record without an identity: nothing but Show in folder
+  purging       a folder whose deletion a 1.0.5 test build started; parts may be gone: Show in folder
+  pending       recorded but never moved (still at its original place): Forget (record only)
+  missing       no longer stored (removed outside Nestsweep): Forget
+
+The manifest is written durably (flushed to disk before it replaces the previous one, which is
+kept as manifest.json.bak). A manifest that exists but can't be read is never treated as empty:
+every quarantine change is refused and the problem is shown, so no record is lost or overwritten.
+Moves into quarantine need a file system with stable file IDs (NTFS or ReFS), so that the moved
+object can be recognised later.
 
 If the item is on a drive with no quarantine folder (D:\\Games\\...), it can't be moved somewhere
 recoverable, so it is left in place and reported; the Recycle Bin is not used as a fallback
@@ -33,7 +42,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import shutil
 import time
 import uuid
 from pathlib import Path
@@ -88,18 +96,55 @@ def _drive(path: str) -> str:
     return os.path.splitdrive(os.path.abspath(path))[0].lower()
 
 
+class QuarantineDamaged(OSError):
+    """The quarantine's record file exists but can't be read. Nothing may be written until it is
+    repaired, or records of items still in quarantine would be lost."""
+    def __init__(self, path: Path, why: str):
+        self.path = path
+        super().__init__(f"Nestsweep can't read its quarantine records ({path}: {why}). Nothing in quarantine was "
+                         f"changed. A copy of the previous records is in {path.name}.bak next to it.")
+
+
 def _load(root: Path) -> list[dict]:
+    """The records, or [] only when no manifest exists. Unreadable or malformed: QuarantineDamaged.
+    No access (another account's admin-only folder): PermissionError."""
+    path = root / MANIFEST
     try:
-        data = json.loads((root / MANIFEST).read_text(encoding="utf-8"))
-        return data if isinstance(data, list) else []
-    except (OSError, ValueError):
+        raw = path.read_bytes()
+    except FileNotFoundError:
         return []
+    except PermissionError:
+        raise
+    except OSError as e:
+        raise QuarantineDamaged(path, str(e))
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as e:
+        raise QuarantineDamaged(path, f"not valid ({e.__class__.__name__})")
+    if not isinstance(data, list) or not all(isinstance(x, dict) for x in data):
+        raise QuarantineDamaged(path, "not a list of records")
+    return data
+
+
+def _write_durable(path: Path, data: bytes) -> None:
+    tmp = path.with_name(path.name + ".tmp")
+    with open(tmp, "wb") as f:
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
 
 
 def _save(root: Path, entries: list[dict]) -> None:
-    tmp = root / (MANIFEST + ".tmp")
-    tmp.write_text(json.dumps(entries, indent=1), encoding="utf-8")
-    os.replace(tmp, root / MANIFEST)
+    """Flushed to disk before it replaces the manifest; the previous manifest is kept as .bak."""
+    path = root / MANIFEST
+    try:
+        prev = path.read_bytes()
+    except FileNotFoundError:
+        prev = None
+    if prev is not None:
+        _write_durable(path.with_name(MANIFEST + ".bak"), prev)
+    _write_durable(path, json.dumps(entries, indent=1).encode("utf-8"))
 
 
 def move_in(path: str, program: str, kind: str, size: int = 0, expect=None) -> dict:
@@ -108,6 +153,8 @@ def move_in(path: str, program: str, kind: str, size: int = 0, expect=None) -> d
     if safety.is_reparse(path) or safety.is_protected_dir(path) or safety.is_inside_windows(path):
         raise PermissionError("protected location")
     root = _root_for(path, create=True)
+    if not safety.stable_file_ids(str(root)):
+        raise OSError("this drive's file system can't identify moved items reliably, so it was left in place")
     if _drive(str(root)) != _drive(path):
         raise OSError("it's on a different drive from Nestsweep's quarantine, so it couldn't be moved "
                       "somewhere it can be restored from. It was left in place.")
@@ -127,8 +174,10 @@ def move_in(path: str, program: str, kind: str, size: int = 0, expect=None) -> d
     _save(root, entries + [entry])
     try:
         safety.move_by_handle(path, str(stored), expect=pre, is_dir=is_dir)
-    except safety.MovedButUnverified:
-        raise                                  # it left its place: the record stays, listed as it really is
+    except safety.MovedButUnverified as moved:
+        # It left its place: the record stays, with where Windows says it went, for recovery.
+        _save(root, entries + [dict(entry, where=moved.where)])
+        raise
     except Exception:
         if not os.path.lexists(stored) and os.path.lexists(path):
             _save(root, entries)
@@ -170,33 +219,71 @@ def _staging(root: Path, entry_id: str) -> Path:
     return root / f"{entry_id}.purging"
 
 
+def _slot_ok(root: Path, e: dict) -> bool:
+    original = str(e.get("original") or "")
+    stored = Path(str(e.get("stored") or ""))
+    expected = root / str(e.get("id")) / os.path.basename(original.rstrip("\\/"))
+    return bool(original) and os.path.normcase(os.path.abspath(stored)) == os.path.normcase(os.path.abspath(expected))
+
+
 def state_of(root: Path, e: dict) -> str:
     if e.get("state") == "purging":
-        return "purging"
-    if os.path.lexists(str(e.get("stored") or "")):
-        return "intact"
+        on_disk = os.path.lexists(str(e.get("stored") or "")) or os.path.lexists(_staging(root, str(e.get("id"))))
+        return "purging" if on_disk else "missing"
+    stored = str(e.get("stored") or "")
+    if stored and os.path.lexists(stored):
+        if not e.get("ident"):
+            return "unverifiable"
+        if not _slot_ok(root, e) or safety.is_reparse(stored):
+            return "changed"
+        try:
+            now = list(safety.file_identity(stored, is_dir=e.get("kind") == "folder")[:2])
+        except OSError:
+            return "changed"
+        return "intact" if now == list(e["ident"])[:2] else "changed"
     if os.path.lexists(str(e.get("original") or "")):
         return "pending"
     return "missing"
 
 
-def list_items() -> list[dict]:
-    out = []
+def _actions(root: Path, e: dict, state: str) -> dict:
+    eid = str(e.get("id"))
+    on_disk = os.path.lexists(str(e.get("stored") or "")) or os.path.lexists(_staging(root, eid))
+    return {"restorable": state == "intact",
+            "deletable": state == "intact" and e.get("kind") != "folder",
+            "showable": on_disk,
+            "forgettable": state in ("pending", "missing") and not os.path.lexists(_staging(root, eid))}
+
+
+def list_items() -> dict:
+    """{"items": [...], "damaged": [message, ...]}. A damaged manifest is reported, never shown as
+    an empty quarantine. Another account's admin-only quarantine that can't be read is skipped."""
+    out, damaged = [], []
     for root, where in ((user_root(), "user"), (machine_root(), "machine")):
-        for e in _load(root):
-            if not (isinstance(e, dict) and isinstance(e.get("id"), str) and _ID.match(e["id"])):
+        try:
+            entries = _load(root)
+        except QuarantineDamaged as e:
+            damaged.append(str(e))
+            continue
+        except PermissionError:
+            continue
+        for e in entries:
+            if not (isinstance(e.get("id"), str) and _ID.match(e["id"])):
                 continue
             state = state_of(root, e)
-            out.append({k: e.get(k) for k in ("id", "original", "program", "kind", "size", "time")}
-                       | {"where": where, "state": state, "restorable": state == "intact"})
-    return out
+            out.append({k: e.get(k) for k in ("id", "original", "program", "kind", "size", "time", "where")}
+                       | {"where_area": where, "state": state} | _actions(root, e, state))
+    return {"items": out, "damaged": damaged}
 
 
 def _find(entry_id: str) -> tuple[Path, list[dict], dict]:
     if not isinstance(entry_id, str) or not _ID.match(entry_id):
         raise FileNotFoundError("That item isn't in quarantine any more.")
     for root in (user_root(), machine_root()):
-        entries = _load(root)
+        try:
+            entries = _load(root)
+        except PermissionError:
+            continue
         for e in entries:
             if isinstance(e, dict) and e.get("id") == entry_id:
                 if _is_machine(root):
@@ -220,7 +307,7 @@ def _checked_stored(root: Path, e: dict) -> Path:
         now = list(safety.file_identity(str(stored), is_dir=e.get("kind") == "folder")[:2])
     except OSError:
         now = None
-    if not ident or now != list(ident):
+    if not ident or now != list(ident)[:2]:
         raise PermissionError("the quarantined item isn't the one that was moved in, so it was left alone")
     return stored
 
@@ -245,10 +332,13 @@ def _check_destination(root: Path, original: str) -> None:
 def restore(entry_id: str) -> str:
     """Put an item back where it was. Refuses if something already exists there."""
     root, entries, e = _find(entry_id)
-    if state_of(root, e) != "intact":
-        raise PermissionError("This item can't be put back: deleting it had already started, so parts of it may be "
-                              "gone. Finish deleting it instead." if e.get("state") == "purging" else
-                              "This item isn't in quarantine any more, so there is nothing to put back.")
+    state = state_of(root, e)
+    if state != "intact":
+        raise PermissionError({
+            "purging": "This item can't be put back: deleting it had already started, so parts of it may be gone.",
+            "changed": "What is in quarantine now isn't the item that was moved in, so nothing was put back.",
+            "unverifiable": "This record can't be checked against the item, so nothing was put back.",
+        }.get(state, "This item isn't in quarantine any more, so there is nothing to put back."))
     stored = _checked_stored(root, e)
     original = e["original"]
     _check_destination(root, original)
@@ -256,7 +346,7 @@ def restore(entry_id: str) -> str:
         raise FileExistsError(f"{original} exists again, so the old copy wasn't put back over it.")
     os.makedirs(os.path.dirname(original), exist_ok=True)
     _check_destination(root, original)        # again, now that the folders exist
-    safety.move_by_handle(str(stored), original, expect=e["ident"], is_dir=e.get("kind") == "folder")
+    safety.move_by_handle(str(stored), original, expect=list(e["ident"])[:2], is_dir=e.get("kind") == "folder")
     try:
         stored.parent.rmdir()
     except OSError:
@@ -266,48 +356,36 @@ def restore(entry_id: str) -> str:
     return original
 
 
-def _write_record(root: Path, entries: list, e: dict) -> None:
-    _save(root, [e if (isinstance(x, dict) and x.get("id") == e["id"]) else x for x in entries])
-
-
 def _delete_record(root: Path, entry_id: str) -> None:
-    _save(root, [x for x in _load(root) if not (isinstance(x, dict) and x.get("id") == entry_id)])
+    _save(root, [x for x in _load(root) if x.get("id") != entry_id])
+
+
+def _delete_file_bound(stored: Path, slot: Path, ident) -> None:
+    """Delete exactly the checked file: it is opened, its location (inside its own slot) and
+    identity are read from that handle, and the delete is set on the same handle."""
+    if os.name == "nt":
+        safety.delete_inside(str(stored), safety.folder_id(str(slot)), is_dir=False, expect=list(ident)[:2])
+        return
+    # development and tests off Windows
+    if safety.is_reparse(str(stored)) or list(safety.file_identity(str(stored))[:2]) != list(ident)[:2]:
+        raise safety.ChangedSinceScan(f"{stored} isn't the item that was moved in, so it was left alone")
+    os.remove(stored)
 
 
 def purge(entry_id: str) -> None:
-    """Delete a quarantined item for good, as an explicit, resumable sequence:
-      1. the record is marked "purging" (from now on it is never offered as Put back)
-      2. the stored item is moved, through a handle to the checked object, to the staging name
-      3. the staged object is checked to still be that object, then deleted
-      4. the empty slot and the record are removed
-    A crash or a locked file at any step leaves the record in "purging"; running it again carries
-    on from wherever it stopped. Only the object that was moved in is ever deleted."""
+    """Delete a quarantined file or shortcut for good, in one step bound to the checked object.
+    The record exists before the delete and is removed only after it (if a crash comes between,
+    the record shows "no longer in quarantine" and can be forgotten). Folders are refused."""
     root, entries, e = _find(entry_id)
-    is_dir = e.get("kind") == "folder"
-    staging = _staging(root, entry_id)
-    if e.get("state") != "purging":
-        stored = _checked_stored(root, e)                  # slot and identity, before anything changes
-        e = dict(e, state="purging")
-        _write_record(root, entries, e)
-    else:
-        stored = Path(str(e.get("stored") or ""))
-    if os.path.lexists(stored):
-        stored = _checked_stored(root, e)
-        if os.path.lexists(staging):
-            raise PermissionError(f"{staging.name} already exists in the quarantine folder, so nothing was deleted")
-        safety.move_by_handle(str(stored), str(staging), expect=e.get("ident"), is_dir=is_dir)
-    if os.path.lexists(staging):
-        try:
-            now = list(safety.file_identity(str(staging), is_dir=is_dir)[:2])
-        except OSError:
-            now = None
-        if safety.is_reparse(str(staging)) or not e.get("ident") or now != list(e["ident"]):
-            raise PermissionError("the item waiting to be deleted isn't the one that was moved in, so it was left alone")
-        if is_dir:
-            shutil.rmtree(staging)               # Python 3.8+ removes junctions inside without following them
-        else:
-            os.remove(staging)
+    if e.get("kind") == "folder":
+        raise PermissionError("Nestsweep 1.0.5 doesn't permanently delete quarantined folders. Use Show in folder "
+                              "and delete it in Explorer if you're sure; then Forget its record here.")
+    if state_of(root, e) != "intact":
+        raise PermissionError("This item isn't the one that was moved in, or isn't in quarantine any more, so "
+                              "nothing was deleted.")
+    stored = _checked_stored(root, e)
     slot = root / entry_id
+    _delete_file_bound(stored, slot, e["ident"])
     try:
         if slot.is_dir() and not safety.is_reparse(str(slot)):
             slot.rmdir()
@@ -321,8 +399,7 @@ def forget(entry_id: str) -> None:
     """Drop the record of an item that isn't stored any more (pending or missing). Never deletes
     anything but this record's own empty slot."""
     root, entries, e = _find(entry_id)
-    state = state_of(root, e)
-    if state not in ("pending", "missing") or os.path.lexists(_staging(root, entry_id)):
+    if not _actions(root, e, state_of(root, e))["forgettable"]:
         raise PermissionError("Only records of items that are no longer stored can be forgotten.")
     slot = root / entry_id
     try:
@@ -332,3 +409,13 @@ def forget(entry_id: str) -> None:
         pass
     _delete_record(root, entry_id)
     common.journal_add("quarantine", entry_id, "forget", e)
+
+
+def location(entry_id: str) -> str:
+    """Where the item is on disk, for Show in folder (the stored item, or a staged folder left by a
+    1.0.5 test build)."""
+    root, _, e = _find(entry_id)
+    for candidate in (str(e.get("stored") or ""), str(_staging(root, entry_id))):
+        if candidate and os.path.lexists(candidate):
+            return candidate
+    raise FileNotFoundError("That item isn't on disk any more.")
