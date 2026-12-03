@@ -187,11 +187,14 @@ class HealthAndRollbackTest(unittest.TestCase):
         self.cur.write_bytes(b"new")
         self.old.write_bytes(b"old")
         hf = self.tmp / "health.json"
-        p = mock.patch.object(updater, "health_file", lambda: hf)
-        p.start()
-        self.addCleanup(p.stop)
-        self.pending = {"txn": "abc123", "from": "1.0.5", "to": updater.__version__, "exe": str(self.cur),
-                        "old": str(self.old), "time": 100.0}
+        for p in (mock.patch.object(updater, "health_file", lambda: hf),
+                  mock.patch.object(common, "acquire_instance_lock", return_value=True),
+                  mock.patch.object(common, "instance_lock_handle", return_value=None)):
+            p.start()
+            self.addCleanup(p.stop)
+        self.pending = {"txn": "abc123", "from": "1.0.4", "to": updater.__version__, "exe": str(self.cur),
+                        "old": str(self.old), "time": 100.0, "phase": "launched",
+                        "watcher": {"pid": 4242, "created": 1}}
 
     def ack(self, **over):
         updater.health_file().write_text(json.dumps({"txn": "abc123", "version": updater.__version__, "pid": 50,
@@ -228,23 +231,50 @@ class HealthAndRollbackTest(unittest.TestCase):
         self.assertIsNotNone(st.get("update_pending"))
 
     def test_watcher_commits_after_a_valid_acknowledgement(self):
+        # The watcher runs from exe.old, so it marks the update committed; the next start removes exe.old.
         st = updater.State({"update_pending": dict(self.pending)})
         proc = mock.Mock(pid=40)
         proc.poll.return_value = None
         self.ack()
         self.assertEqual(updater.watch_new_version(proc, st, timeout=10, sleep=lambda s: None), "ok")
+        self.assertTrue(self.old.exists())
+        self.assertEqual(st.get("update_pending")["phase"], "committed")
+        with mock.patch.object(common, "process_state", return_value="gone"):
+            self.assertIsNone(updater.recover(st, healthy=False, exe=str(self.cur)))
         self.assertFalse(self.old.exists())
         self.assertIsNone(st.get("update_pending"))
 
-    def test_stale_record_is_finished_only_after_every_deadline(self):
-        st = updater.State({"update_pending": dict(self.pending, time=1000.0)})
-        self.assertFalse(updater.reconcile_stale(st, exe=str(self.cur), now=lambda: 1000.0 + 60))
-        self.assertTrue(self.old.exists())
-        self.assertTrue(updater.reconcile_stale(st, exe=str(self.cur), now=lambda: 1000.0 + updater.HEALTH_TIMEOUT + 121))
+    def test_new_build_finishes_only_when_healthy_and_unwatched(self):
+        st = updater.State({"update_pending": dict(self.pending)})
+        for watcher in ("alive", "unknown"):
+            with mock.patch.object(common, "process_state", return_value=watcher):
+                self.assertIsNotNone(updater.recover(st, healthy=True, exe=str(self.cur), now=lambda: 200.0))
+            self.assertTrue(self.old.exists(), watcher)
+        with mock.patch.object(common, "process_state", return_value="gone"):
+            self.assertIsNotNone(updater.recover(st, healthy=False, exe=str(self.cur)))    # R4-02: preflight
+            self.assertTrue(self.old.exists())
+            self.assertIsNone(updater.recover(st, healthy=True, exe=str(self.cur)))
         self.assertFalse(self.old.exists())
-        st = updater.State({"update_pending": dict(self.pending, to="0.0.1", time=0.0)})
-        self.old.write_bytes(b"old")
-        self.assertFalse(updater.reconcile_stale(st, exe=str(self.cur), now=lambda: 10_000.0))
+        self.assertEqual(self.cur.read_bytes(), b"new")
+
+    def test_unreadable_watcher_is_waited_for_a_day(self):
+        st = updater.State({"update_pending": dict(self.pending)})
+        with mock.patch.object(common, "process_state", return_value="unknown"):
+            self.assertIsNotNone(updater.recover(st, healthy=True, exe=str(self.cur), now=lambda: 100.0 + 3600))
+            self.assertIsNone(updater.recover(st, healthy=True, exe=str(self.cur),
+                                              now=lambda: 100.0 + updater.UNKNOWN_WATCHER_GRACE + 1))
+        self.assertFalse(self.old.exists())
+
+    def test_unhealthy_new_build_without_a_watcher_puts_the_previous_one_back(self):
+        st = updater.State({"update_pending": dict(self.pending)})
+        with mock.patch.object(common, "process_state", return_value="alive"):
+            self.assertFalse(updater.recover_unhealthy(st, exe=str(self.cur), launch=False))   # the watcher decides
+        self.assertEqual(self.cur.read_bytes(), b"new")
+        with mock.patch.object(common, "process_state", return_value="gone"):
+            self.assertTrue(updater.recover_unhealthy(st, exe=str(self.cur), launch=False))
+        self.assertEqual(self.cur.read_bytes(), b"old")
+        self.assertIsNone(st.get("update_pending"))
+        self.assertEqual(st.get("update_failed")["version"], updater.__version__)
 
     def test_watch_needs_this_transaction_from_the_launched_process(self):
         st = updater.State({"update_pending": dict(self.pending)})
@@ -268,9 +298,25 @@ class HealthAndRollbackTest(unittest.TestCase):
             r = updater.watch_new_version(None, st, timeout=60, sleep=lambda s: None, now=lambda: next(clock))
         self.assertEqual(r, "rolled_back")
         self.assertEqual(self.cur.read_bytes(), b"old")
-        self.assertEqual(self.cur.with_name("Nestsweep.exe.failed").read_bytes(), b"new")
+        self.assertFalse(self.old.exists())                   # one atomic rename, nothing left over
         self.assertEqual(st.get("update_failed")["version"], updater.__version__)
         relaunch.assert_called_once_with(str(self.cur))
+
+    def test_rollback_moves_a_still_running_copy_aside(self):
+        st = updater.State({"update_pending": dict(self.pending)})
+        real, calls = os.replace, []
+
+        def replace(a, b):
+            calls.append((a, b))
+            if len(calls) == 1:
+                raise PermissionError("the new exe is still running")
+            return real(a, b)
+        with mock.patch.object(updater.os, "replace", replace):
+            updater.rollback(dict(self.pending), None, st, launch=False)
+        self.assertEqual(self.cur.read_bytes(), b"old")
+        self.assertEqual(updater.failed_path(self.cur).read_bytes(), b"new")
+        updater.recover(updater.State({}), exe=str(self.cur))          # no transaction: the moved-aside build goes
+        self.assertFalse(updater.failed_path(self.cur).exists())
 
     def test_new_copy_exiting_early_rolls_back_without_waiting(self):
         st = updater.State({"update_pending": dict(self.pending)})
@@ -279,6 +325,17 @@ class HealthAndRollbackTest(unittest.TestCase):
         with mock.patch.object(updater, "relaunch"):
             self.assertEqual(updater.watch_new_version(proc, st, timeout=3600, sleep=lambda s: self.fail("waited")),
                              "rolled_back")
+        self.assertEqual(self.cur.read_bytes(), b"old")
+
+    def test_blocked_rollback_keeps_everything_for_the_next_start(self):
+        st = updater.State({"update_pending": dict(self.pending)})
+        with mock.patch.object(updater.os, "replace", side_effect=PermissionError("held open by another program")), \
+                self.assertRaises(PermissionError):
+            updater.rollback(dict(self.pending), None, st, launch=False)
+        self.assertEqual((self.cur.read_bytes(), self.old.read_bytes()), (b"new", b"old"))
+        self.assertIsNotNone(st.get("update_pending"))               # nothing forgotten
+        with mock.patch.object(common, "process_state", return_value="gone"):
+            self.assertTrue(updater.recover_unhealthy(st, exe=str(self.cur), launch=False))
         self.assertEqual(self.cur.read_bytes(), b"old")
 
     def test_launch_failure_rolls_back_on_the_spot(self):
@@ -301,6 +358,29 @@ class HealthAndRollbackTest(unittest.TestCase):
         with self.assertRaises(OSError):
             updater.swap(self.cur, new)
         self.assertEqual(self.cur.read_bytes(), b"new")
+
+
+class ProcessStateTest(unittest.TestCase):
+    """Round 5: "unknown" is never treated as "gone"."""
+    def test_unreadable_means_unknown_and_counts_as_alive(self):
+        for pid in (None, "x", 0, -1):
+            self.assertEqual(common.process_state(pid, 1), "unknown")
+        with mock.patch.object(common.ctypes, "WinDLL", side_effect=OSError("no kernel32"), create=True):
+            self.assertEqual(common.process_state(1234, 1), "unknown")
+            self.assertTrue(common.process_alive(1234, 1))
+
+    @unittest.skipUnless(os.name == "nt", "Windows process API")
+    def test_real_processes(self):
+        me = os.getpid()
+        created = common.process_created(me)
+        self.assertEqual(common.process_state(me, created), "alive")
+        self.assertEqual(common.process_state(me, created + 1), "gone")          # same id, another process
+        self.assertEqual(common.process_state(me, None), "unknown")              # can't say which process
+        import subprocess
+        p = subprocess.Popen(["cmd", "/c", "exit 0"])
+        c = common.process_created(p.pid)
+        p.wait()
+        self.assertIn(common.process_state(p.pid, c), ("gone",))
 
 
 class TransactionTest(KeyedTest):

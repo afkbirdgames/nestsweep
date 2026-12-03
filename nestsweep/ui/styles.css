@@ -431,3 +431,6 @@ svg { flex: none; }
   white-space: pre-line; max-height: 220px; overflow: auto; padding: 12px 14px; border-radius: var(--r);
   background: var(--bg); border: 1px solid var(--line); color: var(--text); font-size: 13px; user-select: text;
 }
+
+/* quarantine records that are not intact */
+.warn-text { color: var(--amber); }

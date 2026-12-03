@@ -12,10 +12,10 @@ Behavior that can only be proven on real Windows is listed in [VM-TESTING.md](VM
 
 ## Summary
 
-Statuses reflect both rounds. Round 1 overstated three items (NS-09, NS-11, NS-13); the re-audit
+Statuses reflect every round so far. Round 1 overstated three items (NS-09, NS-11, NS-13); the re-audit
 was right, and they are corrected below. See "Round 2" for the re-audit's findings.
 
-| ID | Finding (short) | Audit | Status after round 2 | Main changes |
+| ID | Finding (short) | Audit | Status (latest round) | Main changes |
 |---|---|---|---|---|
 | NS-01 | Updater accepts unsigned executables | Critical | **Fixed** in code; key provisioning and the one unsigned 1.0.4→1.0.5 hop **Need verification** | Ed25519 manifest; replay floor; redirects checked first; mandatory signing provenance (NEW-10) |
 | NS-02 | One elevation grants admin to the whole app | High | **Mitigated**; broker **Deferred** | No per-user/Store uninstall, and no self-update, while elevated; protected winget path; one instance per session |
@@ -26,7 +26,7 @@ was right, and they are corrected below. See "Round 2" for the re-audit's findin
 | NS-07 | Driver approval narrower than the WUA package | High | **Mitigated + Restricted**; compatible IDs **Need verification** | Allowlist; exact revision; every instance listed (NEW-06); re-checked after backups |
 | NS-08 | Driver Restore can force onto several devices | High | **Restricted + Mitigated** | Fresh enumeration: target must be connected, no other device sharing its hardware ID |
 | NS-09 | Privileged recovery trusts weak state | High | **Fixed** (round 1 and 2 claims were inaccurate; see round 3) | Per-area trust checks; every archive and side record used by a restore must itself be admin-only; quarantine checks its own trust; own folder never hidden, unreadable owner refused |
-| NS-10 | No crash-safe commit or rollback for self-update | High | **Mitigated** | Transaction before swap; lock and transaction handed to the new process; only the watcher commits; stale records finished by a healthy restart; rollback on launch failure |
+| NS-10 | No crash-safe commit or rollback for self-update | High | **Fixed** in code (round 5); the two-rename instant **Mitigated**; **Needs verification** on Windows (RELEASE-CHECKLIST D–G) | Durable state machine (staged → swapped → launched → committed) with one recovery rule run at every start; previous exe removed only after a confirmed healthy build; unhealthy build with no watcher restores the previous one; atomic rollback |
 | NS-11 | CI can replace published binaries | High | **Fixed** in CI (round 1 claim was inaccurate); repo settings needed | Tag builds only ever *create* a draft; no uploads into an existing release (NEW-04) |
 | NS-12 | Mandatory update is UI-only and fails open | Medium | **Fixed** | Backend gate; failed checks retried after a minute; persistent "Check again" (NEW-07) |
 | NS-13 | WinGet installs a different version than reviewed | Medium | **Fixed** (round 1 claim was inaccurate); post-check **Deferred** | Version *and* source required; failed scans and duplicate IDs rejected |
@@ -209,20 +209,38 @@ recovery keeps re-checking services, and task/startup restores keep their path c
 **Tests.** `DriverRestoreTest.test_restore_refuses_without_trusted_permissions`,
 `test_restore_refuses_a_digest_mismatch_with_the_admin_side_record`. ACL behavior: VM-TESTING §6.
 
-### NS-10: Self-update has no crash-safe commit or automatic rollback — Mitigated
+### NS-10: Self-update has no crash-safe commit or automatic rollback — Fixed (round 5); one instant Mitigated
 
-**Change.** The new download is fsynced before the swap. The previous copy (`Nestsweep.exe.old`) is
-kept until the new version calls `app_ready`, which the UI sends only after loading its rules and
-overview, not at the first bridge call. The old process stays alive with its window closed
-(`watch_new_version`): if the new version doesn't report healthy within 3 minutes, or exits first,
-it moves the new exe to `.failed`, puts the old one back, relaunches it, and the app shows that the
-update didn't start. A single-instance lock stops two copies updating at once.
+**Change (round 5 replaces the earlier patches).** The update is a small durable state machine,
+one record (`update_pending`) written with synchronous SQLite commits:
+`staged` (verified download next to the exe) → `swapped` (exe → exe.old, download → exe) →
+`launched` (new copy started with its transaction id and the instance lock) → `committed` (the
+watcher saw the new copy's acknowledgement) → cleared (exe.old removed). Every start runs one
+recovery rule (`updater.recover`) that looks only at the record, the running version and the path
+it runs from, so it gives the same answer however a crash happened:
 
-**Remaining.** A power cut in the instant between the two renames leaves `Nestsweep.exe.old` but no
-`Nestsweep.exe`; renaming it back by hand restores the app. Closing this window entirely needs a
-separate launcher, which is the rewrite this release avoids.
+- previous version at the main path: the update never took effect or was undone. Clear the record
+  and the leftover download. This is non-destructive and also runs before an install, so an
+  interrupted preparation never blocks updates (R4-01).
+- new version at the main path: remove exe.old only if the watcher already committed, or this copy
+  passed its self-check *and* the watcher process is verifiably gone (three-way check: alive / gone
+  / unknown; unknown waits up to a day). Before an install, nothing is removed (R4-02).
+- new version that failed its self-check or never became ready within 150 s, with no watcher:
+  put the previous version back itself (`recover_unhealthy`).
+- exe.old running and exe missing (a crash between the renames): it renames itself back.
+- any other version, or an install that no longer exists: the record is history and is cleared.
 
-**Tests.** `HealthAndRollbackTest`, `UpdateSourceTest.test_old_copy_is_removed_only_once_the_ui_has_fully_loaded`.
+Rollback stops the new copy, takes the instance lock, then replaces exe with exe.old in one rename
+(moving a still-running new exe aside first only if that rename fails). The record is deleted last,
+so an interrupted rollback is finished by the next start.
+
+**Remaining.** A power cut in the instant between the two renames leaves only
+`Nestsweep.exe.old`; starting it now restores itself, but shortcuts point at the missing exe until
+then. Closing that instant entirely needs a separate launcher (future hardening).
+
+**Tests.** `tests/test_interruption.py` crashes the real code at every rename, delete and record
+write of a successful update (7 points), a failed one (9 points) and with an unhealthy new build,
+then simulates a restart and checks the outcome; `HealthAndRollbackTest`, `ProcessStateTest`.
 
 ### NS-11: CI can replace published binaries without independent provenance — Fixed (CI); settings needed
 
@@ -447,3 +465,96 @@ checklist.
 **Tests added in round 4:** `RenameRound4Test`, `UpdateOwnershipRound4Test`, `UninstallRound4Test`,
 `OwnerRound4Test`, registry snapshot tests with rewritten values and unreadable keys, interrupted
 purge, slot-scoped pruning, and the execution-time Startup re-check.
+
+## Round 5: convergence (response to the review of `f009201`)
+
+The aim of this round was a release candidate, not more scope. Every round-4 finding was checked
+against the code before it was fixed; all eight were valid.
+
+**The updater: patches replaced by a state machine.** Rounds 2–4 each found another transaction
+edge case, because recovery was spread over several functions that each guessed from partial
+information. Round 5 replaces them with the explicit state machine described under NS-10: four
+recorded phases and one recovery rule driven by facts that survive any crash (record, running
+version, running path). It is somewhat more code than round 4 (each recovery case is now spelled
+out instead of implied), but every case is in one place, and it is tested by crashing it at every
+step rather than by checking that individual safeguards exist.
+
+| ID | Finding | Assessment | Status | Change |
+|---|---|---|---|---|
+| R4-01 | An interrupted preparation blocked updates forever | **Valid, High** | **Fixed** | A record whose `from` version is running from the main path is cleared, with its download, by the next install attempt (no restart needed) |
+| R4-02 | Install could delete `.old` while the running build was unhealthy | **Valid, High** | **Fixed** | Install only runs the non-destructive recovery; exe.old is removed only for a committed update or by a build that passed its self-check with no live watcher. It also refuses while an unexplained `Nestsweep.exe.old` exists, instead of deleting it |
+| R4-03 | Purge deleted a path checked earlier | **Valid, High** | **Fixed** | Delete for good marks the record `purging`, moves the stored object by handle (identity checked on the handle) to a staging name built from the quarantine root and record id, re-checks the staged object's identity, and deletes only that |
+| R4-04 | A post-rename verification failure was reported as an ordinary failure | **Valid** | **Fixed** | After the rename, the held source handle reports where the object is; anything other than "at the destination" raises `MovedButUnverified` (with Windows' answer). Quarantine keeps the record in that case instead of dropping it |
+| R4-05 | A partly purged folder was still offered as Put back | **Valid** | **Fixed** | Records are `intact`, `purging`, `pending` or `missing`, shown as such. Only `intact` offers Put back; `purging` offers only Finish deleting (and restore refuses it server-side); `pending`/`missing` offer only Forget, which deletes nothing |
+| R4-06 | Mixed-action tasks were judged by their first program | **Valid** | **Fixed** | A task is offered only if *every* action is a program inside the install folder; mail, message, COM-handler, unreadable or mixed actions mean it is left alone |
+| R4-07 | Store absence was inferred from empty output | **Valid** | **Fixed** | The check must print exactly `present` or `absent` (with `-ErrorAction Stop`); anything else is "unknown", and leftovers aren't offered |
+| R4-08 | Legacy `.old` retirement assumed where the file came from | **Valid** | **Fixed** | Removed only with no transaction recorded and only if the file is byte-for-byte the published v1.0.3 or v1.0.4 exe (SHA-256 as GitHub records it). Any other `.old` is kept and reported |
+| NEW-08 (rest) | DeleteKey could erase a value written after the emptiness check | Valid | **Fixed by refusal** | Cleanup never deletes registry keys, only approved values that are still unchanged. Empty keys stay (documented) |
+| R2-05 (rest) | Sensitivity confirmation used the listed entry | Valid | **Fixed** | Judged on the entry Windows has now (and the listed one), under the change lock |
+| — | `process_alive` treated read errors as "gone" in some paths | Valid | **Fixed** | `process_state` returns alive / gone / unknown; only a certain "gone" allows a destructive step |
+
+### Release blockers
+
+None are known in the code. These must all be true before v1.0.5 is published (they are sections
+A, B and I of [RELEASE-CHECKLIST.md](RELEASE-CHECKLIST.md)):
+
+1. Codex has independently verified the candidate commit, and found nothing new at release-blocker level.
+2. The full test suite passes on real Windows for the candidate commit.
+3. The production signing key exists offline and its public half is in `PUBLIC_KEYS`. With the
+   list empty, 1.0.5 would have no way to verify any later update.
+4. Every section of RELEASE-CHECKLIST.md passes on Windows 10 and Windows 11, including packaged
+   v1.0.4 migration, successful, failed and interrupted updates, rollback, and quarantine.
+5. Repository settings: release immutability, a maintainer-only `v*` tag ruleset, and 2FA.
+6. The maintainer confirms the provenance statement (NS-18).
+
+### Acceptable documented limitations
+
+- **Two-rename instant.** If power is cut between the two renames, only `Nestsweep.exe.old`
+  remains. Starting it restores itself, but shortcuts are broken until then.
+- **Unreadable watcher.** If the watcher's state can't be read at all, the previous exe is kept for
+  up to a day before a healthy build removes it. This wastes some disk space and is never destructive.
+- **Unexplained `.old`.** An unrecorded `Nestsweep.exe.old` that isn't a published v1.0.3/1.0.4
+  exe blocks in-app updates, with a message naming it, until the user removes it. This includes
+  a v1.0.2 copy, which is no longer published.
+- **Two installs.** One install's unfinished update blocks in-app updates from another copy for
+  the same Windows user until that install is started once. The message names the install.
+- **Registry.** Empty registry keys are left behind by Cleanup. Each value is compared and then
+  deleted, so a write in between those two steps is lost; Windows has no conditional delete.
+- **Uninstaller registry leftovers.** A whole leftover key tree is exported to `.reg` and then
+  deleted. A value written between the export and the delete isn't in the backup. These items are
+  opt-in.
+- **Quarantine purge.** The staged object's identity is checked, then it is deleted by path. In
+  between, it is protected only by the quarantine folder's access control (the user's own folder,
+  or an administrators-only one that is verified each time).
+- **Conservative refusals.** These are left for the user to remove by hand: tasks with any
+  non-program action, Store apps whose removal can't be confirmed, and quarantine items that
+  moved but couldn't be verified (shown with where Windows reports them).
+- **Deferred earlier, unchanged.** The NS-02 admin broker, the NS-06 SCM APIs and the NS-13
+  post-install check.
+
+### Future hardening opportunities
+
+- A small separate launcher that owns the exe swap, closing the two-rename instant.
+- Update records keyed by install path, so separate installs never wait on each other.
+- Purge by deleting each child through handles opened beneath a held directory handle.
+- Snapshot-bound (per-value) removal for uninstaller registry leftovers, as Cleanup does.
+- Authenticode signing of the exe, alongside the Ed25519 manifest.
+- The NS-02 broker, the NS-06 SCM APIs and the NS-13 post-check.
+
+**Tests added in round 5.** `tests/test_interruption.py`:
+- crash sweeps over every update step (successful, failed and unhealthy-build runs);
+- crash sweep over every purge step;
+- R4-01, R4-02, R4-03, R4-04 and R4-05 scenarios;
+- moved installs and unexplained `.old` files;
+- pending, missing and intact record states.
+
+Elsewhere:
+- `ProcessStateTest`;
+- held-open rollback, the moved-aside build and the unwatched unhealthy build;
+- task-action data cases and the Store answer cases;
+- emptied keys never deleted;
+- live-entry sensitivity;
+- legacy `.old` provenance.
+
+The round-4 tests that asserted source text were replaced by behaviour tests where the behaviour
+can be run off Windows.

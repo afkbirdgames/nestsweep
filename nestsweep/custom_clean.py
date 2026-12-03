@@ -353,12 +353,13 @@ def reg_fingerprint(snapshot) -> str:
     return hashlib.sha256(repr(snapshot).encode("utf-8", "replace")).hexdigest()
 
 
-def _delete_snapshot(root: int, sub: str, snapshot, whole_keys: bool = True) -> int:
-    """Delete the approved values whose content is still exactly what was approved, then (with
-    whole_keys) each approved key only if nothing at all is left in it. Returns how many approved
-    values were left alone because they changed."""
+def _delete_snapshot(root: int, sub: str, snapshot) -> int:
+    """Delete the approved values whose content is still exactly what was approved. Keys themselves
+    are never deleted, not even ones that look empty: there is no way to delete a key only if it is
+    still empty (a value added after the check would go with it), so empty keys stay. Returns how
+    many approved values were left alone because they changed."""
     kept = 0
-    for rel, names in snapshot:                       # deepest first
+    for rel, names in snapshot:
         path = sub + ("\\" + rel if rel else "")
         try:
             with winreg.OpenKey(root, path, 0, winreg.KEY_SET_VALUE | winreg.KEY_READ) as k:
@@ -373,17 +374,6 @@ def _delete_snapshot(root: int, sub: str, snapshot, whole_keys: bool = True) -> 
                     winreg.DeleteValue(k, name)
         except FileNotFoundError:
             continue
-        if not whole_keys:
-            continue
-        try:
-            vals, subs = _read_key(root, path)
-        except OSError:
-            continue                                  # can't tell it's empty: keep it
-        if not vals and not subs:
-            try:
-                winreg.DeleteKey(root, path)          # fails if a subkey appeared meanwhile: then it stays
-            except OSError:
-                pass
     return kept
 
 
@@ -535,7 +525,7 @@ def clean(findings: list[Finding], progress=None) -> dict:
                         stats["changed"] += 1           # gained or changed entries since the analysis
                         continue
                     # Only what was approved, each value compared again right before it goes.
-                    if _delete_snapshot(root, sub, f.ident[2], whole_keys=not value):
+                    if _delete_snapshot(root, sub, f.ident[2]):
                         stats["changed"] += 1
                 elif f.kind == "action":
                     pins.release()            # our hold on a folder mustn't block the action

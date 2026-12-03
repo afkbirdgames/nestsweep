@@ -2,6 +2,7 @@
 audit finding it covers. Everything system-facing is mocked; only temp files the tests create are
 touched, so these run anywhere CI runs."""
 import base64
+import hashlib
 import json
 import os
 import re
@@ -203,6 +204,17 @@ class DialogTest(unittest.TestCase):
             self.assertEqual(r["kind"], "PermissionError")
             se.assert_not_called()
             self.assertTrue(a.sm_set_enabled("i", False, True)["ok"])
+
+    def test_sensitivity_is_judged_on_the_live_entry(self):
+        """R2-05 remainder: the list said "Updater", Windows now says it's the audio service."""
+        listed = sm.StartupItem("i", "windows_service", "Vendor Updater", "ra.exe", "Vendor", "", True)
+        now = sm.StartupItem("i", "windows_service", "Realtek Audio Service", "ra.exe", "Realtek", "", True)
+        a = api.Api()
+        a._cache["sm"] = {"i": listed}
+        with mock.patch.object(sm, "disabled_by_nestsweep", return_value=False), \
+                mock.patch.object(sm, "live", return_value=now), mock.patch.object(sm, "set_enabled") as se:
+            self.assertEqual(a.sm_set_enabled("i", False)["kind"], "PermissionError")
+        se.assert_not_called()
 
 
 # ---------------------------------------------------------------- NS-12: the backend gate
@@ -1021,12 +1033,15 @@ class CleanupRound2Test(unittest.TestCase):
         before, after = self.run_patches(patches, go)
         self.assertNotEqual(before, after)
 
-    def test_unreadable_key_is_never_taken_as_empty(self):
-        tree = {"K": {"vals": {"a": 1}, "subs": []}}
+    def test_keys_are_never_deleted_even_when_emptied(self):
+        """Round 5: an emptied key stays (a value added between the check and DeleteKey would be lost)."""
+        tree = {"K": {"vals": {"a": 1}, "subs": ["S"]}, "K\\S": {"vals": {"b": 2}, "subs": []}}
         log, patches = self.fake_registry(tree)
-        patches.append(mock.patch.object(cc.winreg, "QueryInfoKey", side_effect=PermissionError(5, "denied")))
-        self.run_patches(patches, lambda: cc._delete_snapshot(0, "K", [["", [["a", cc._value_digest((1, 1))]]]]))
+        self.run_patches(patches, lambda: cc._delete_snapshot(0, "K", self.run_patches(
+            self.fake_registry(tree)[1], lambda: cc.reg_snapshot(0, "K"))))
+        self.assertEqual(sorted(log["deleted_vals"]), [("K", "a"), ("K\\S", "b")])
         self.assertEqual(log["deleted_keys"], [])
+        self.assertNotIn("DeleteKey", Path(cc.__file__).read_text(encoding="utf-8"))
 
     def test_file_delete_handle_shuts_out_writers(self):
         w = object.__new__(safety._Win32)
@@ -1194,7 +1209,8 @@ class RulesHealthTest(unittest.TestCase):
     def test_a_build_missing_its_rules_never_acknowledges(self):
         a = api.Api()
         with mock.patch.object(cc, "RULES_FILE", Path(tempfile.mkdtemp()) / "rules.ini"), \
-                mock.patch.object(updater, "acknowledge") as ack, mock.patch.object(updater, "reconcile_stale") as rec:
+                mock.patch.object(updater, "acknowledge") as ack, mock.patch.object(updater, "recover") as rec, \
+                mock.patch.object(updater, "recover_unhealthy", return_value=False):
             r = a.app_ready()
             self.assertFalse(r["ok"])
             self.assertFalse(a.cc_rules()["ok"])
@@ -1203,7 +1219,8 @@ class RulesHealthTest(unittest.TestCase):
 
     def test_healthy_build_acknowledges(self):
         a = api.Api()
-        with mock.patch.object(updater, "acknowledge") as ack, mock.patch.object(updater, "reconcile_stale"):
+        with mock.patch.object(updater, "acknowledge") as ack, mock.patch.object(updater, "recover"), \
+                mock.patch.object(updater, "retire_legacy_old"):
             self.assertTrue(a.app_ready()["ok"])
         ack.assert_called_once()
 
@@ -1321,8 +1338,33 @@ class Round3MiscTest(unittest.TestCase):
         self.assertIn('"digest": lo.detail.get("digest", "")', removal)
         # NS-05 (round 4): ownership and digest come from one read of the same exported XML
         self.assertIn("powershell_json(_TASK_READ)", src.split("def find_leftovers")[1])
-        self.assertIn("([xml]$x).Task.Actions.Exec", un._TASK_READ)
         self.assertIn("GetBytes($x)", un._TASK_READ)
+
+    def test_every_task_action_must_belong_to_the_program(self):
+        """R4-06: a task is a candidate only if all of its actions are programs inside the install folder."""
+        loc = os.path.abspath("/apps/Tool")
+        inside, outside = os.path.join(loc, "upd.exe"), os.path.abspath("/elsewhere/other.exe")
+        ok = un.task_commands({"Actions": 2, "Exec": f'"{inside}"\n{os.path.join(loc, "b.exe")}'}, loc)
+        self.assertEqual(len(ok), 2)
+        for t in ({"Actions": 2, "Exec": inside},                         # + a mail/message/COM action
+                  {"Actions": 2, "Exec": f"{inside}\n{outside}"},          # one program lives elsewhere
+                  {"Actions": -1, "Exec": ""},                             # actions couldn't be read
+                  {"Actions": 1, "Exec": ""},                              # a COM handler only
+                  {"Actions": 1, "Exec": outside}):
+            self.assertIsNone(un.task_commands(t, loc), t)
+
+    def test_store_absence_needs_an_explicit_answer(self):
+        """R4-07"""
+        sw = un.Software(id="appx:Pkg_1.0_x64__abc", name="Pkg", version="", publisher="", install_location="",
+                         install_date="", size_bytes=0, uninstall_string="", quiet_uninstall_string="",
+                         is_store_app=True)
+        for out, want in (("present\r\n", "present"), ("absent", "absent"), ("", "unknown"),
+                          ("WARNING: something\nabsent", "unknown"), ("[]", "unknown")):
+            with mock.patch.object(common, "powershell", return_value=out):
+                self.assertEqual(un.registration_state(sw), want, repr(out))
+        with mock.patch.object(common, "powershell", side_effect=RuntimeError("access denied")):
+            self.assertEqual(un.registration_state(sw), "unknown")
+            self.assertTrue(un.still_installed(sw))
 
     def test_rename_structure_is_laid_out_by_ctypes(self):
         src = Path(safety.__file__).read_text(encoding="utf-8")
@@ -1367,18 +1409,33 @@ class RenameRound4Test(unittest.TestCase):
         self.assertTrue(args[0].endswith(os.path.basename(dst)) and os.path.isabs(args[0].replace("\\??\\", "")))
 
     def test_arrival_is_checked(self):
+        """R4-04: after the rename, the held handle says where the object is; a mismatch is reported as
+        moved-but-unverified, never as an ordinary failure that would suggest nothing moved."""
         class W:
             def open_for_move(self, p, d): return "h"
             def open_target_folder(self, p): return "hd"
-            def open_meta(self, p, d): return "hr"
             def attributes(self, h): return safety.FILE_ATTRIBUTE_DIRECTORY if h == "hd" else 0
-            def identity(self, h): return (1, 2, 3, 4) if h == "h" else (9, 9, 9, 9)     # something else arrived
-            def dos_path(self, h): return os.path.abspath("/y") if h == "hd" else os.path.abspath("/y/b")
+            def identity(self, h): return (1, 2, 3, 4)
+            def dos_path(self, h): return os.path.abspath("/y") if h == "hd" else os.path.abspath("/somewhere/else")
             def rename(self, h, *a, **k): pass
             def close(self, h): pass
         with mock.patch.object(safety.os, "name", "nt"), mock.patch.object(safety, "_win32", lambda: W()), \
-                mock.patch.object(safety, "long_path", lambda p: p), self.assertRaises(OSError):
+                mock.patch.object(safety, "long_path", lambda p: p), self.assertRaises(safety.MovedButUnverified) as e:
             safety.move_by_handle(os.path.abspath("/x/a"), os.path.abspath("/y/b"))
+        self.assertEqual(e.exception.where, os.path.abspath("/somewhere/else"))
+
+    def test_problems_before_the_rename_are_ordinary_refusals(self):
+        class W:
+            def open_for_move(self, p, d): return "h"
+            def open_target_folder(self, p): return "hd"
+            def attributes(self, h): return safety.FILE_ATTRIBUTE_DIRECTORY if h == "hd" else 0
+            def identity(self, h): return (9, 9, 9, 9)
+            def dos_path(self, h): return os.path.abspath("/y")
+            def rename(self, h, *a, **k): raise AssertionError("must not rename")
+            def close(self, h): pass
+        with mock.patch.object(safety.os, "name", "nt"), mock.patch.object(safety, "_win32", lambda: W()), \
+                mock.patch.object(safety, "long_path", lambda p: p), self.assertRaises(safety.ChangedSinceScan):
+            safety.move_by_handle(os.path.abspath("/x/a"), os.path.abspath("/y/b"), expect=(1, 2, 3, 4))
 
     def test_handle_relative_rename_is_no_longer_used(self):
         src = Path(safety.__file__).read_text(encoding="utf-8")
@@ -1392,8 +1449,8 @@ class UpdateOwnershipRound4Test(unittest.TestCase):
         self.cur = self.tmp / "Nestsweep.exe"
         self.cur.write_bytes(b"new")
         updater.old_path(self.cur).write_bytes(b"old")
-        self.first = {"txn": "first", "to": updater.__version__, "exe": str(self.cur),
-                      "old": str(updater.old_path(self.cur)), "time": 0.0}
+        self.first = {"txn": "first", "from": "1.0.4", "to": updater.__version__, "exe": str(self.cur),
+                      "old": str(updater.old_path(self.cur)), "time": 0.0, "phase": "launched"}
 
     def test_commit_and_rollback_check_ownership_before_any_file(self):
         st = updater.State({"update_pending": dict(self.first, txn="second")})
@@ -1423,20 +1480,25 @@ class UpdateOwnershipRound4Test(unittest.TestCase):
     def test_stale_record_needs_the_watcher_to_be_gone(self):
         rec = dict(self.first, watcher={"pid": 4242, "created": 1})
         st = updater.State({"update_pending": rec})
-        with mock.patch.object(common, "process_alive", return_value=True):
-            self.assertFalse(updater.reconcile_stale(st, exe=str(self.cur), now=lambda: 1e9))
+        with mock.patch.object(common, "process_state", return_value="alive"):
+            self.assertIsNotNone(updater.recover(st, healthy=True, exe=str(self.cur), now=lambda: 1e9))
         self.assertTrue(updater.old_path(self.cur).exists())
-        with mock.patch.object(common, "process_alive", return_value=False):
-            self.assertTrue(updater.reconcile_stale(st, exe=str(self.cur), now=lambda: 1e9))
+        with mock.patch.object(common, "process_state", return_value="gone"):
+            self.assertIsNone(updater.recover(st, healthy=True, exe=str(self.cur), now=lambda: 1e9))
         self.assertFalse(updater.old_path(self.cur).exists())
 
-    def test_legacy_old_copy_is_retired_only_without_a_transaction(self):
-        """R3-07"""
+    def test_legacy_old_copy_is_retired_only_with_proof(self):
+        """R3-07 / R4-08: no transaction AND byte-identical to a published 1.0.3/1.0.4 exe."""
+        old = updater.old_path(self.cur)
+        legacy = hashlib.sha256(b"old").hexdigest()
         with mock.patch.object(common, "FROZEN", True):
-            self.assertFalse(updater.retire_legacy_old(updater.State({"update_pending": self.first}), exe=str(self.cur)))
-            self.assertTrue(updater.old_path(self.cur).exists())
-            self.assertTrue(updater.retire_legacy_old(updater.State({}), exe=str(self.cur)))
-        self.assertFalse(updater.old_path(self.cur).exists())
+            self.assertFalse(updater.retire_legacy_old(updater.State({}), exe=str(self.cur)))      # unknown file
+            with mock.patch.object(updater, "LEGACY_OLD_SHA256", {legacy}):
+                self.assertFalse(updater.retire_legacy_old(updater.State({"update_pending": self.first}),
+                                                           exe=str(self.cur)))
+                self.assertTrue(old.exists())
+                self.assertTrue(updater.retire_legacy_old(updater.State({}), exe=str(self.cur)))
+        self.assertFalse(old.exists())
 
 
 class UninstallRound4Test(unittest.TestCase):

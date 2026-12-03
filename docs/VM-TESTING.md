@@ -85,10 +85,12 @@ Use a test key and a private fork, or temporarily point `REPO` at a test reposit
   and an unsigned release are all ignored or refused.
 - Serve an older signed release after a newer one was seen: ignored.
 - A new version that crashes on startup: within 3 minutes the previous version is back, with the
-  "didn't start" message. A new version that hangs before loading: same.
+  "didn't start" message. A new version that hangs before loading: same. (Round 5: the full,
+  finite list of update and quarantine checks is [RELEASE-CHECKLIST.md](RELEASE-CHECKLIST.md),
+  sections C–H.)
 - Required update + disconnect the network + restart: changes stay locked; scans and Wake work.
 - Kill the process between the two renames (debugger breakpoint in `swap`): `Nestsweep.exe.old`
-  remains; renaming it back restores the app (documented remaining risk).
+  remains; starting it renames itself back to `Nestsweep.exe` (shortcuts are broken until then).
 - Two windows can't run at once (second launch shows "already open").
 
 ## 7b. Round 2 update checks (migration blocker, NEW-02, NEW-03, NEW-07)
@@ -105,8 +107,8 @@ Use a test key and a private fork, or temporarily point `REPO` at a test reposit
   put back.
 - While the old copy is waiting, double-click Nestsweep.exe yourself: the second copy says
   "already open" (the lock was handed to the new copy) and acknowledges nothing.
-- Kill the old (watching) process right after the new version starts: `.old` stays; start
-  Nestsweep again more than 5 minutes later and it is removed.
+- Kill the old (watching) process right after the new version starts: `.old` stays; at the next
+  start of the new version (healthy, watcher gone) it is removed.
 - Make Windows refuse the uninstaller's job (run Nestsweep inside a job that forbids nesting, e.g.
   under some remote-management tools): leftovers aren't offered.
 - Elevated (also with another admin's credentials): **Update now** is disabled with "open

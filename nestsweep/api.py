@@ -120,15 +120,24 @@ class Api:
     @_endpoint
     def app_ready(self):
         """The UI has fully started (data loaded, page drawn). This copy checks its own bundle and
-        only then acknowledges a pending update; the waiting old process does the rest. Raises (no
-        acknowledgement, so the update is rolled back) if anything this build needs is missing."""
+        only then acknowledges a pending update; the waiting old process does the rest. If the check
+        fails, no acknowledgement is written (the watcher rolls back), and if no watcher is left this
+        copy puts the previous version back itself."""
         if not self._ready:
-            self_check()
+            try:
+                self_check()
+            except Exception:
+                if updater.recover_unhealthy():
+                    self._close_window()
+                raise
             self._ready = True
-            updater.acknowledge()         # only for the transaction this process was started for
-            updater.reconcile_stale()     # the old process died before finishing: finish for it
-            updater.retire_legacy_old()   # what 1.0.2-1.0.4's updater left for us to remove
+            updater.acknowledge()                  # only for the transaction this process was started for
+            updater.recover(healthy=True)          # finish an update whose watcher is gone
+            updater.retire_legacy_old()            # the unrecorded exe.old a 1.0.3/1.0.4 update left
         return True
+
+    def _close_window(self) -> None:
+        threading.Timer(0.5, lambda: self._window and self._window.destroy()).start()
 
     # ------------------------------------------------------------- self-update and the safety gate
 
@@ -368,6 +377,12 @@ class Api:
         quarantine.purge(entry_id)
         return True
 
+    @_endpoint
+    @_changes(recovery=True)
+    def qu_forget(self, entry_id: str):
+        quarantine.forget(entry_id)            # drops a record whose item is no longer stored; deletes nothing
+        return True
+
     # ------------------------------------------------------------- performance (sleep mode)
 
     def _po_json(self, p):
@@ -435,15 +450,16 @@ class Api:
         (undo or change), gated, and changed, and set_enabled re-checks right before writing that
         the entry still has the command that was read."""
         cached = self._cache["sm"][item_id]
-        if not on and startup_manager.needs_care(cached) and not confirmed:
-            raise PermissionError(f"Switching off {cached.name} could turn off protection, sound, input or "
-                                  "accessibility. Confirm to continue.")
         if not self._change_lock.acquire(blocking=False):
             raise BusyError("Nestsweep is still finishing another change. Try again when it's done.")
         try:
             now = startup_manager.live(cached)
             if now is None or now.command != cached.command:
                 raise RuntimeError(f"{cached.name} changed since the list was loaded. Scan again.")
+            # Judged on what Windows has now (and on what the user was shown), not the list alone.
+            if not on and not confirmed and (startup_manager.needs_care(now) or startup_manager.needs_care(cached)):
+                raise PermissionError(f"Switching off {now.name} could turn off protection, sound, input or "
+                                      "accessibility. Confirm to continue.")
             undo = bool(on) and not now.enabled and startup_manager.disabled_by_nestsweep(now)
             self._gate(recovery=undo)
             startup_manager.set_enabled(now, bool(on), expect_command=cached.command)

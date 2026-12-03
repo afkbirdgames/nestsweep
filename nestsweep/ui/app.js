@@ -532,9 +532,11 @@
       ${(un.quarantine || []).length ? `<div class="panel" style="margin-top:14px">
         <div class="panel-head"><h2>Removed leftovers</h2><span class="sub">Kept so you can put them back. ${size(un.quarantine.reduce((a, q) => a + (q.size || 0), 0))}</span></div>
         <div class="list">${un.quarantine.map((q) => `<div class="row">
-          <span class="chip">${esc(q.kind)}</span><span class="cell"><span class="name">${esc(q.original)}</span><span class="meta">${esc(q.program)} · removed ${esc(q.time)}</span></span>
-          <button class="btn sm" data-qrestore="${esc(q.id)}">${I.restore}Put back</button>
-          <button class="btn sm ghost" data-qpurge="${esc(q.id)}">${I.trash}Delete for good</button></div>`).join("")}</div></div>` : ""}
+          <span class="chip">${esc(q.kind)}</span><span class="cell"><span class="name">${esc(q.original)}</span><span class="meta">${esc(q.program)} · removed ${esc(q.time)}${QSTATE[q.state] ? ` · <span class="warn-text">${QSTATE[q.state]}</span>` : ""}</span></span>
+          ${q.restorable ? `<button class="btn sm" data-qrestore="${esc(q.id)}">${I.restore}Put back</button>
+          <button class="btn sm ghost" data-qpurge="${esc(q.id)}">${I.trash}Delete for good</button>`
+          : q.state === "purging" ? `<button class="btn sm ghost" data-qpurge="${esc(q.id)}">${I.trash}Finish deleting</button>`
+          : `<button class="btn sm ghost" data-qforget="${esc(q.id)}">Forget</button>`}</div>`).join("")}</div></div>` : ""}
       ${selbar(un.picked.size, "program", `<button class="btn danger" data-act="un-remove" ${S.busy.uninstaller ? "disabled" : ""}>${I.trash}Uninstall</button>`)}`;
   }
 
@@ -545,6 +547,12 @@
     setStatus(`${plural(S.un.items.length, "program")} installed.`);
   }
 
+  const QSTATE = {
+    purging: "Deleting it didn't finish. Parts of it may already be gone, so it can't be put back.",
+    pending: "It was never moved: it's still at its original location.",
+    missing: "It's no longer in quarantine (removed outside Nestsweep).",
+  };
+
   async function quRestore(id) {
     const q = (S.un.quarantine || []).find((x) => x.id === id);
     if (!q || !(await modal({ title: "Put this back?", body: `<p>${esc(q.original)} will be moved back where it was.</p>`, confirm: "Put back" }))) return;
@@ -554,9 +562,20 @@
   }
   async function quPurge(id) {
     const q = (S.un.quarantine || []).find((x) => x.id === id);
-    if (!q || !(await modal({ title: "Delete this for good?", danger: true, confirm: "Delete permanently", cancel: "Keep it",
-      body: `<p>${esc(q.original)} (${size(q.size || 0)}) will be deleted permanently and can't be put back.</p>` }))) return;
-    await work("uninstaller", "Deleting", () => call("qu_purge", id));
+    if (!q) return;
+    const ok = q.state === "purging"
+      ? await modal({ title: "Finish deleting this?", danger: true, confirm: "Finish deleting", cancel: "Not now",
+        body: `<p>Deleting ${esc(q.original)} started earlier but didn't finish. What is left of it will be deleted permanently.</p>` })
+      : await modal({ title: "Delete this for good?", danger: true, confirm: "Delete permanently", cancel: "Keep it",
+        body: `<p>${esc(q.original)} (${size(q.size || 0)}) will be deleted permanently and can't be put back.</p>` });
+    if (!ok) return;
+    try { await work("uninstaller", "Deleting", () => call("qu_purge", id)); } finally { unScan(); }
+  }
+  async function quForget(id) {
+    const q = (S.un.quarantine || []).find((x) => x.id === id);
+    if (!q || !(await modal({ title: "Forget this record?", confirm: "Forget", cancel: "Keep it",
+      body: `<p>${QSTATE[q.state] || ""} Nestsweep will stop listing it. Nothing is deleted.</p>` }))) return;
+    await work("uninstaller", "Updating the list", () => call("qu_forget", id));
     unScan();
   }
 
@@ -994,6 +1013,7 @@
     if ((x = el("[data-url]"))) { try { await call("open_url", x.dataset.url); } catch (err) { /* ignore */ } return; }
     if ((x = el("[data-kind]"))) { S.sm.kind = x.dataset.kind; return rerender(); }
     if ((x = el("[data-qrestore]"))) { try { await quRestore(x.dataset.qrestore); } catch (err) { /* reported */ } return; }
+    if ((x = el("[data-qforget]"))) { try { await quForget(x.dataset.qforget); } catch (err) { /* reported */ } return; }
     if ((x = el("[data-qpurge]"))) { if (updateBlocks("qu-purge")) return showUpdate(); try { await quPurge(x.dataset.qpurge); } catch (err) { /* reported */ } return; }
     if ((x = el("[data-expand]"))) { e.stopPropagation(); S.po.open = S.po.open === x.dataset.expand ? null : x.dataset.expand; return rerender(); }
     if (el("[data-skip]") && updateBlocks("edit")) { e.stopPropagation(); return showUpdate(); }

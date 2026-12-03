@@ -100,10 +100,16 @@ def process_created(pid: int):
         return None
 
 
-def process_alive(pid, created) -> bool:
-    """Is that exact process (id and creation time) still running?"""
-    if not pid or created is None:
-        return False
+def process_state(pid, created) -> str:
+    """"alive" (that exact process: id and creation time), "gone" (it has certainly exited or the id
+    now belongs to another process), or "unknown" (it couldn't be established either way). Callers
+    that would act destructively on "gone" must treat "unknown" as possibly alive."""
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return "unknown"
+    if pid <= 0:
+        return "unknown"
     try:
         from ctypes import wintypes
         k = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -111,18 +117,31 @@ def process_alive(pid, created) -> bool:
         k.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
         k.CloseHandle.argtypes = [ctypes.c_void_p]
         k.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.DWORD)]
-        h = k.OpenProcess(0x1000, False, int(pid))
+        h = k.OpenProcess(0x1000, False, pid)             # PROCESS_QUERY_LIMITED_INFORMATION
         if not h:
-            return ctypes.get_last_error() == 5      # access denied: it exists, so assume it's alive
+            # ERROR_INVALID_PARAMETER: no process has this id at all. Anything else: can't tell.
+            return "gone" if ctypes.get_last_error() == 87 else "unknown"
         try:
             code = wintypes.DWORD()
-            if not k.GetExitCodeProcess(h, ctypes.byref(code)) or code.value != 259:   # STILL_ACTIVE
-                return False
+            if not k.GetExitCodeProcess(h, ctypes.byref(code)):
+                return "unknown"
+            if code.value != 259:                         # not STILL_ACTIVE: it has exited
+                return "gone"
         finally:
             k.CloseHandle(h)
-        return process_created(pid) == created
+        if created is None:
+            return "unknown"                              # running, but which process is it?
+        now = process_created(pid)
+        if now is None:
+            return "unknown"
+        return "alive" if now == created else "gone"
     except (OSError, AttributeError, ValueError):
-        return True                                  # can't tell: don't act as if it were gone
+        return "unknown"
+
+
+def process_alive(pid, created) -> bool:
+    """Conservative: True unless that exact process has certainly gone."""
+    return process_state(pid, created) != "gone"
 
 
 # ---------------------------------------------------------------- one copy at a time

@@ -313,6 +313,15 @@ class ChangedSinceScan(OSError):
     """The item at this path isn't the one that was scanned and approved (replaced or modified)."""
 
 
+class MovedButUnverified(OSError):
+    """The rename went through, but where the item ended up couldn't be confirmed. It is no longer
+    at its source path, so this must never be reported (or undone) as if nothing had moved."""
+    def __init__(self, source: str, dest: str, where: str | None = None):
+        self.source, self.dest, self.where = source, dest, where
+        super().__init__(f"{source} was moved, but Nestsweep couldn't confirm it arrived at {dest}"
+                         + (f" (Windows reports {where})" if where else ""))
+
+
 def file_identity(path: str, is_dir: bool = False) -> tuple[int, int, int, int]:
     """What a scanned item *is*: (volume serial, file index, size, last-write time), read from a
     handle to the item itself (never through a junction at the end of the path). Cleanup records
@@ -357,6 +366,8 @@ def move_by_handle(path: str, dest: str, expect=None, is_dir: bool = False) -> t
             raise FileExistsError(dest)
         got = file_identity(path, is_dir)
         os.rename(path, dest)
+        if os.path.lexists(path) or not os.path.lexists(dest):
+            raise MovedButUnverified(path, dest)
         return got
     w = _win32()
     dest = os.path.abspath(dest)
@@ -376,13 +387,14 @@ def move_by_handle(path: str, dest: str, expect=None, is_dir: bool = False) -> t
                 raise ChangedSinceScan(f"{parent} is or leads through a link, so nothing was moved")
             target = "\\??\\" + dest if re.match(r"^[A-Za-z]:\\", dest) else dest
             w.rename(h, target)
-            hr = w.open_meta(_win_path(dest), is_dir)
+            # From here on the item has moved. The held handle is the object itself, so its path
+            # says where it really is; anything short of "at dest" is reported as moved-unverified.
             try:
-                if not same_identity(got, w.identity(hr), True) or \
-                        os.path.normcase(w.dos_path(hr)).rstrip("\\") != os.path.normcase(long_path(dest)).rstrip("\\"):
-                    raise OSError(f"{path} didn't arrive at {dest} as expected")
-            finally:
-                w.close(hr)
+                where = w.dos_path(h)
+            except OSError:
+                where = None
+            if where is None or os.path.normcase(where).rstrip("\\") != os.path.normcase(long_path(dest)).rstrip("\\"):
+                raise MovedButUnverified(path, dest, where)
         finally:
             w.close(hd)
         return got

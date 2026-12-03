@@ -282,12 +282,15 @@ def _remember_location(sw: Software) -> None:
 def registration_state(sw: Software) -> str:
     """After the vendor uninstaller exits: "present", "absent" or "unknown" (couldn't read)."""
     if sw.is_store_app:
+        # Only an explicit answer counts: empty or unexpected output, or any error, is "unknown".
         try:
-            return "present" if common.powershell_json(
-                "Get-AppxPackage | Where-Object { $_.PackageFullName -eq $env:NS_PKG }", args={"pkg": sw.id[5:]}) \
-                else "absent"
+            out = common.powershell(
+                "$p = @(Get-AppxPackage -ErrorAction Stop | Where-Object { $_.PackageFullName -eq $env:NS_PKG });"
+                " if ($p.Count -gt 0) { 'present' } else { 'absent' }", args={"pkg": sw.id[5:]}, strict=True)
         except Exception:
             return "unknown"
+        out = out.strip()
+        return out if out in ("present", "absent") else "unknown"
     hive_name, _, sub = sw.reg_path.partition("\\")
     if not sub or hive_name not in common.HIVES:
         return "unknown"
@@ -399,15 +402,15 @@ def find_leftovers(sw: Software, others: list[Software] = ()) -> list[Leftover]:
             # One read per task: its exported definition gives both the program (to decide
             # ownership) and the digest (to re-check at removal), so they describe the same task.
             for t in common.powershell_json(_TASK_READ):
-                exe = os.path.expandvars((t.get("Exec") or "").strip('"'))
-                if not (exe and t.get("Digest") and not safety.is_system_task(t["Path"]) and safety.is_under(exe, loc)):
+                cmds = task_commands(t, loc)
+                if not (cmds and t.get("Digest") and not safety.is_system_task(t["Path"])):
                     continue
                 try:
                     safety.check_task_ref(t["Path"], t["Name"])
                 except ValueError:
                     continue
                 out.append(Leftover("task", t["Path"] + t["Name"], {"path": t["Path"], "name": t["Name"],
-                                                                    "exec": t["Exec"], "digest": t["Digest"],
+                                                                    "exec": "; ".join(cmds), "digest": t["Digest"],
                                                                     "loc": loc, "suggested": False}))
         except Exception:
             pass
@@ -431,11 +434,27 @@ def find_leftovers(sw: Software, others: list[Software] = ()) -> list[Leftover]:
 # Every non-Microsoft task, read once: its exported XML, the SHA-256 of that XML (the whole
 # definition: every action, trigger, account and setting) and the first program, from the same XML.
 _TASK_READ = ("Get-ScheduledTask | Where-Object { $_.TaskPath -notlike '\\Microsoft\\*' } | ForEach-Object {"
-              " $x = [string](Export-ScheduledTask -InputObject $_); $c = '';"
-              " try { $c = [string](([xml]$x).Task.Actions.Exec | Select-Object -First 1).Command } catch { };"
-              " [pscustomobject]@{ Path = $_.TaskPath; Name = $_.TaskName; Exec = $c;"
+              " $x = [string](Export-ScheduledTask -InputObject $_); $ex = @(); $n = -1;"
+              " try { $a = ([xml]$x).Task.Actions;"
+              "  $n = @($a.ChildNodes | Where-Object { $_.NodeType -eq 'Element' }).Count;"
+              "  $ex = @($a.ChildNodes | Where-Object { $_.LocalName -eq 'Exec' } | ForEach-Object { [string]$_.Command }) } catch { };"
+              " [pscustomobject]@{ Path = $_.TaskPath; Name = $_.TaskName; Actions = $n; Exec = ($ex -join [char]10);"
               " Digest = (-join ([Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::Unicode.GetBytes($x))"
               " | ForEach-Object { $_.ToString('x2') })) } }")
+
+
+def task_commands(t: dict, loc: str) -> list[str] | None:
+    """A task is a candidate only if EVERY one of its actions is a program inside `loc`. A task that
+    also sends mail, shows a message, runs a COM handler, runs something elsewhere, or whose
+    actions couldn't be read, is ambiguous and left alone."""
+    raw = [c for c in str(t.get("Exec") or "").split("\n") if c.strip()]
+    if not raw or t.get("Actions") != len(raw):
+        return None
+    cmds = [os.path.expandvars(c.strip().strip('"')) for c in raw]
+    if not all(c and safety.is_under(c, loc) for c in cmds):
+        return None
+    return cmds
+
 
 def _maybe_shared(loc: str, sw: Software, others: list[Software], tokens: dict) -> bool:
     """Could this install folder hold another program too? True when it's named after the publisher

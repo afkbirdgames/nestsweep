@@ -27,7 +27,7 @@ can't change a published release.
 ## Each release
 
 1. Bump `nestsweep/__init__.py` and `version_info.txt` (CI refuses a mismatch with the tag).
-2. Merge to `main` once tests and the VM checklist (docs/VM-TESTING.md) pass.
+2. Merge to `main` once every line of docs/RELEASE-CHECKLIST.md up to section H passes for that exact commit.
 3. Tag it:
    ```powershell
    git tag v1.0.5

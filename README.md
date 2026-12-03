@@ -75,6 +75,9 @@ Nestsweep is built to leave something behind rather than delete the wrong thing.
     the very same, unchanged file right before it's deleted; anything changed or created since is
     left alone. The confirmation shows the real folders involved.
   - Temp files created or changed in the last 48 hours are left alone.
+  - Registry rules delete only the approved values that are still unchanged. Registry keys
+    themselves are never deleted, not even emptied ones: Windows can't delete a key "only if it
+    is still empty", so a setting written in between could be lost.
   - Emptying the Recycle Bin is never part of a cleanup. It has its own button and confirmation,
     and only empties exactly what you were shown.
 - **Dialogs** open with the focus on Cancel, so pressing Enter by habit never confirms a change.

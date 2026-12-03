@@ -16,6 +16,14 @@ it from. Every move is done through a handle to the checked object, into a desti
 that is held open and checked to have no junction or link on its path. The machine quarantine is only used while its folder and manifest are
 verifiably administrators-only.
 
+Each record is in exactly one state, shown as such:
+  intact    the item sits in its slot, unchanged: Put back or Delete for good
+  purging   Delete for good has started; the item is moved to a staging name and deleted there.
+            Never offered as Put back (parts of it may already be gone): Finish deleting
+  pending   the record was written but the move never happened (the item is still where it was):
+            Forget (drops the record only)
+  missing   the stored item is gone for some other reason: Forget
+
 If the item is on a drive with no quarantine folder (D:\\Games\\...), it can't be moved somewhere
 recoverable, so it is left in place and reported; the Recycle Bin is not used as a fallback
 because Windows silently deletes items that are too big for it.
@@ -119,8 +127,10 @@ def move_in(path: str, program: str, kind: str, size: int = 0, expect=None) -> d
     _save(root, entries + [entry])
     try:
         safety.move_by_handle(path, str(stored), expect=pre, is_dir=is_dir)
+    except safety.MovedButUnverified:
+        raise                                  # it left its place: the record stays, listed as it really is
     except Exception:
-        if not os.path.lexists(stored):
+        if not os.path.lexists(stored) and os.path.lexists(path):
             _save(root, entries)
             try:
                 slot.rmdir()
@@ -136,7 +146,11 @@ def _prune(root: Path, entries: list) -> list:
     (never a path taken from the record), and only if it is a plain, empty folder."""
     out = []
     for e in entries:
-        if isinstance(e, dict) and e.get("stored") and not os.path.lexists(str(e["stored"])):
+        # pending (still at its original place) or malformed (no original): never moved, dropped.
+        # missing (gone from both places) stays listed so the user sees it; purging always stays.
+        if isinstance(e, dict) and e.get("stored") and e.get("state") != "purging" and \
+                not os.path.lexists(str(e["stored"])) and \
+                (not e.get("original") or os.path.lexists(str(e["original"]))):
             rid = e.get("id")
             if isinstance(rid, str) and _ID.match(rid):
                 slot = root / rid
@@ -150,12 +164,31 @@ def _prune(root: Path, entries: list) -> list:
     return out
 
 
+def _staging(root: Path, entry_id: str) -> Path:
+    """Where Delete for good moves an item before deleting it: built from the root and a valid id,
+    outside the slot, so it can never be a name the item itself had."""
+    return root / f"{entry_id}.purging"
+
+
+def state_of(root: Path, e: dict) -> str:
+    if e.get("state") == "purging":
+        return "purging"
+    if os.path.lexists(str(e.get("stored") or "")):
+        return "intact"
+    if os.path.lexists(str(e.get("original") or "")):
+        return "pending"
+    return "missing"
+
+
 def list_items() -> list[dict]:
     out = []
     for root, where in ((user_root(), "user"), (machine_root(), "machine")):
         for e in _load(root):
-            if isinstance(e, dict) and os.path.lexists(str(e.get("stored", ""))):
-                out.append({k: e.get(k) for k in ("id", "original", "program", "kind", "size", "time")} | {"where": where})
+            if not (isinstance(e, dict) and isinstance(e.get("id"), str) and _ID.match(e["id"])):
+                continue
+            state = state_of(root, e)
+            out.append({k: e.get(k) for k in ("id", "original", "program", "kind", "size", "time")}
+                       | {"where": where, "state": state, "restorable": state == "intact"})
     return out
 
 
@@ -212,6 +245,10 @@ def _check_destination(root: Path, original: str) -> None:
 def restore(entry_id: str) -> str:
     """Put an item back where it was. Refuses if something already exists there."""
     root, entries, e = _find(entry_id)
+    if state_of(root, e) != "intact":
+        raise PermissionError("This item can't be put back: deleting it had already started, so parts of it may be "
+                              "gone. Finish deleting it instead." if e.get("state") == "purging" else
+                              "This item isn't in quarantine any more, so there is nothing to put back.")
     stored = _checked_stored(root, e)
     original = e["original"]
     _check_destination(root, original)
@@ -229,21 +266,69 @@ def restore(entry_id: str) -> str:
     return original
 
 
+def _write_record(root: Path, entries: list, e: dict) -> None:
+    _save(root, [e if (isinstance(x, dict) and x.get("id") == e["id"]) else x for x in entries])
+
+
+def _delete_record(root: Path, entry_id: str) -> None:
+    _save(root, [x for x in _load(root) if not (isinstance(x, dict) and x.get("id") == entry_id)])
+
+
 def purge(entry_id: str) -> None:
-    """Delete a quarantined item for good: only this record's own slot, after checking it."""
+    """Delete a quarantined item for good, as an explicit, resumable sequence:
+      1. the record is marked "purging" (from now on it is never offered as Put back)
+      2. the stored item is moved, through a handle to the checked object, to the staging name
+      3. the staged object is checked to still be that object, then deleted
+      4. the empty slot and the record are removed
+    A crash or a locked file at any step leaves the record in "purging"; running it again carries
+    on from wherever it stopped. Only the object that was moved in is ever deleted."""
     root, entries, e = _find(entry_id)
-    stored = _checked_stored(root, e)
-    # Deleted where it is, after the slot and identity checks. The quarantine folders are the
-    # user's own (per-user) or verified administrators-only (machine), so nobody else can swap the
-    # slot's contents. If deletion stops part-way (a locked file), the item stays at the same path
-    # with the same identity, still listed, so it can be retried.
-    if e.get("kind") == "folder":
-        shutil.rmtree(stored)                  # Python 3.8+ removes junctions without following them
+    is_dir = e.get("kind") == "folder"
+    staging = _staging(root, entry_id)
+    if e.get("state") != "purging":
+        stored = _checked_stored(root, e)                  # slot and identity, before anything changes
+        e = dict(e, state="purging")
+        _write_record(root, entries, e)
     else:
-        stored.unlink()
+        stored = Path(str(e.get("stored") or ""))
+    if os.path.lexists(stored):
+        stored = _checked_stored(root, e)
+        if os.path.lexists(staging):
+            raise PermissionError(f"{staging.name} already exists in the quarantine folder, so nothing was deleted")
+        safety.move_by_handle(str(stored), str(staging), expect=e.get("ident"), is_dir=is_dir)
+    if os.path.lexists(staging):
+        try:
+            now = list(safety.file_identity(str(staging), is_dir=is_dir)[:2])
+        except OSError:
+            now = None
+        if safety.is_reparse(str(staging)) or not e.get("ident") or now != list(e["ident"]):
+            raise PermissionError("the item waiting to be deleted isn't the one that was moved in, so it was left alone")
+        if is_dir:
+            shutil.rmtree(staging)               # Python 3.8+ removes junctions inside without following them
+        else:
+            os.remove(staging)
+    slot = root / entry_id
     try:
-        stored.parent.rmdir()
+        if slot.is_dir() and not safety.is_reparse(str(slot)):
+            slot.rmdir()
     except OSError:
         pass
-    _save(root, [x for x in entries if not (isinstance(x, dict) and x.get("id") == entry_id)])
+    _delete_record(root, entry_id)
     common.journal_add("quarantine", entry_id, "purge", e)
+
+
+def forget(entry_id: str) -> None:
+    """Drop the record of an item that isn't stored any more (pending or missing). Never deletes
+    anything but this record's own empty slot."""
+    root, entries, e = _find(entry_id)
+    state = state_of(root, e)
+    if state not in ("pending", "missing") or os.path.lexists(_staging(root, entry_id)):
+        raise PermissionError("Only records of items that are no longer stored can be forgotten.")
+    slot = root / entry_id
+    try:
+        if slot.is_dir() and not safety.is_reparse(str(slot)) and not any(slot.iterdir()):
+            slot.rmdir()
+    except OSError:
+        pass
+    _delete_record(root, entry_id)
+    common.journal_add("quarantine", entry_id, "forget", e)

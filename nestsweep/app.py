@@ -3,17 +3,19 @@ from __future__ import annotations
 
 import ctypes
 import sys
+import threading
 from pathlib import Path
 
 import webview
 
-from . import common
+from . import common, updater
 from .api import Api
 
 UI_DIR = Path(__file__).resolve().parent / "ui"
 
 BG = (0x15, 0x17, 0x1C)        # --bg
 TEXT = (0xEC, 0xEE, 0xF2)
+READY_DEADLINE = 150      # seconds; shorter than the watcher's own wait (updater.HEALTH_TIMEOUT)
 
 
 def _colorref(rgb) -> ctypes.c_int:
@@ -54,8 +56,23 @@ def main() -> None:
         width=1240, height=800, min_size=(1040, 680), background_color="#15171C", text_select=False)
     api._attach(window)
     window.events.shown += lambda: _dark_title_bar(window)
-    webview.start(gui="edgechromium", debug="--debug" in sys.argv, private_mode=False,
-                  storage_path=str(common.APP_DIR / "webview"))
+
+    def not_ready():
+        # The new version of an unfinished update that never finished starting, with nobody left
+        # to watch it: put the previous version back rather than run half-started.
+        if not api._ready and updater.recover_unhealthy():
+            window.destroy()
+    deadline = threading.Timer(READY_DEADLINE, not_ready)
+    deadline.daemon = True
+    deadline.start()
+    try:
+        webview.start(gui="edgechromium", debug="--debug" in sys.argv, private_mode=False,
+                      storage_path=str(common.APP_DIR / "webview"))
+    except Exception:
+        updater.recover_unhealthy()     # the window couldn't open at all
+        raise
+    finally:
+        deadline.cancel()
     common.release_instance_lock()
     if api.after_close:   # after an update: wait for the new version to start, or put this one back
         api.after_close()
