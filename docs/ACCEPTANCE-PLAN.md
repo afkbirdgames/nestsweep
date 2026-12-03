@@ -24,8 +24,24 @@ Why: the first full Windows run of A1 found that `ScanSmokeTest` still expected 
 | Check | Windows Server 2022 | Windows Server 2025 |
 |---|---|---|
 | A1, both runs | PASS (290 ok, 1 allowed skip) | PASS (290 ok, 1 allowed skip) |
-| Candidate build (lint, notices, PyInstaller, release gate) | PASS (only the production key is reported missing, as expected) | (windows-latest) |
+| Candidate build (lint, notices, PyInstaller, release gate; **no test step**, see the open decision below) | PASS (only the production key is reported missing, as expected) | (windows-latest) |
 | F3 probe: the helper holds the lock, checked by the candidate's own `acquire_instance_lock()` | PASS | |
+
+**OPEN DECISION: `build.yml` runs the test suite elevated (blocks A2, the v1.0.5 tag build and every
+test-feed build).** GitHub's Windows runners give job steps an administrator token. Since the
+remediation rounds, the candidate correctly refuses to update itself as administrator, and two
+quarantine/update tests assume a standard user. So `python -m unittest` in `build.yml`'s "Run
+tests" step fails 11 tests (9 × "updates itself only when it isn't running as administrator",
+`test_unreadable_other_area_is_skipped_not_damaged`,
+`test_failed_swap_and_failed_undo_keep_the_record`). `build.yml` last ran green for v1.0.4, before
+that refusal existed. The earlier "A2-equivalent" acceptance job skipped the test step, which is
+why this surfaced only now, through the fixture demonstration. The suite passes as a standard user
+(A1). Fixing it changes the candidate, so it needs your decision and a Codex check:
+- **(a) recommended:** `build.yml` runs the unchanged suite as a temporary standard user (as A1
+  does); no test or product change;
+- **(b)** test-only changes that pin those 11 tests to a non-elevated `is_admin()`. Weaker: they
+  then wouldn't show what happens on a real elevated runner.
+Until then, the CI fixture demo skips only that step, visibly; every other `build.yml` step runs.
 
 **Approved interpretations** (section 9): all four. Codex has confirmed the carry-forward, row by
 row (section 2): valid D–H evidence and the key-independent I rows carry forward; I7 needs a

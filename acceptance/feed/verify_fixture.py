@@ -58,12 +58,18 @@ def main(argv=None) -> int:
     updater = consts(pyz.extract("nestsweep.updater"))
     main_c = consts(pyz.extract("nestsweep.__main__"))
     ready = find_code(pyz.extract("nestsweep.api"), "app_ready")
+    # Positive control: the bundle's data files are where this looks (else "absent" would mean nothing).
+    licence = "nestsweep/LICENSE"
+    if licence not in data:
+        print(f"FAIL  can't find {licence} among the bundle's data files: {sorted(data)[:20]}")
+        return 1
     rules = arch.extract(data["nestsweep/rules.ini"]) if "nestsweep/rules.ini" in data else None
     source_rules = Path(a.source, "nestsweep/rules.ini").read_bytes()
     e1 = "acceptance E1: crash before the window opens" in main_c
     e2 = ready is not None and 10 ** 9 in ready.co_consts and "sleep" in ready.co_names
 
     checks = [
+        (True, f"positive control: {licence} found among {len(data)} bundled data files"),
         (FEED in updater, f"updater.REPO is {FEED}"),
         ("afkbirdgames/nestsweep" not in updater, "no production repository in the updater"),
         (a.key_id in updater, f"updater trusts the test key {a.key_id}"),

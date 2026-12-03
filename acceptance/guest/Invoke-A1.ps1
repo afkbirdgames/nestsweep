@@ -16,9 +16,12 @@
       a1_inventory.py    -> runN-inventory.txt  every test id discovery loads
       python -m unittest discover -s tests -v   -> runN.log   (the exact command A1 names)
       exit code          -> runN.exit
+  Each run works in its own new folder (a copy of -Repo without .git, plus an output folder); only
+  that folder is shared with the temporary user, so no permission on -Repo, -OutDir or anything
+  else is changed. Its evidence is copied to -OutDir and the folder is deleted.
   Everything this changes is put back and checked afterwards: Developer Mode (its original value,
-  or absent), the temporary user and its profile, the scheduled task, the batch-logon right, and
-  the ACL entries granted on -Repo and -OutDir. If any of that can't be verified, the script fails.
+  or absent), the temporary user and its profile, the scheduled task, the batch-logon right and
+  the run folder. If any of that can't be verified, the script fails.
 
   Start it from an elevated PowerShell.
 
@@ -52,8 +55,7 @@ $candidate = if (Test-Path $marker) { (Get-Content $marker -Raw).Trim() } else {
 if ($candidate -ne $ExpectedCandidate) { throw "the checkout is $candidate, expected $ExpectedCandidate" }
 
 $tooling = Split-Path $PSScriptRoot -Parent                 # ...\acceptance
-$identityPy = Join-Path $OutDir "identity.py"
-@"
+$identityText = @"
 import ctypes, os, tempfile, _winapi
 def err(e):
     return str(getattr(e, 'winerror', None) or getattr(e, 'errno', '') or '')
@@ -72,21 +74,21 @@ try:
     print('JUNCTION_PRIV=1'); print('JUNCTION_ERR=')
 except OSError as e:
     print('JUNCTION_PRIV=0'); print('JUNCTION_ERR=' + err(e)); print('JUNCTION_DETAIL=' + repr(e))
-"@ | Set-Content -Path $identityPy -Encoding ASCII
+"@
 
-function Write-RunScript([string] $n) {
-    $cmd = Join-Path $OutDir "run$n.cmd"
+function Write-RunScript([string] $n, [string] $repo, [string] $out) {
+    $cmd = Join-Path $out "run$n.cmd"
     @"
 @echo off
 set GITHUB_ACTIONS=1
 set PYTHONIOENCODING=utf-8
 set NSLAB_CANDIDATE=$candidate
-cd /d "$Repo"
-"$Python" "$identityPy" > "$OutDir\run$n-identity.txt" 2>&1
-whoami /groups >> "$OutDir\run$n-identity.txt" 2>&1
-"$Python" "$tooling\a1_inventory.py" --repo "$Repo" --out "$OutDir\run$n-inventory.txt" > "$OutDir\run$n-inventory.log" 2>&1
-"$Python" -m unittest discover -s tests -v > "$OutDir\run$n.log" 2>&1
-echo %ERRORLEVEL% > "$OutDir\run$n.exit"
+cd /d "$repo"
+"$Python" "$identityPy" > "$out\run$n-identity.txt" 2>&1
+whoami /groups >> "$out\run$n-identity.txt" 2>&1
+"$Python" "$tooling\a1_inventory.py" --repo "$repo" --out "$out\run$n-inventory.txt" > "$out\run$n-inventory.log" 2>&1
+"$Python" -m unittest discover -s tests -v > "$out\run$n.log" 2>&1
+echo %ERRORLEVEL% > "$out\run$n.exit"
 "@ | Set-Content -Path $cmd -Encoding ASCII
     return $cmd
 }
@@ -153,16 +155,27 @@ function Set-BatchLogonRight([string] $sid, [string] $user, [bool] $grant) {
     if ((Test-BatchLogonRight $sid $user) -ne $grant) { throw "the batch-logon right for $user ($sid) isn't $(if ($grant) {'granted'} else {'removed'})" }
 }
 
-# ---- ACL entries for the temporary user on the checkout and output folder
+# ---- the run folder: the only thing shared with the temporary user
 function Grant-Folder([string] $path, [string] $sid) {
     & icacls $path /grant "*${sid}:(OI)(CI)M" /T /Q | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "icacls /grant on $path failed ($LASTEXITCODE)" }
 }
-function Revoke-Folder([string] $path, [string] $sid, [string] $user) {
-    & icacls $path /remove:g "*$sid" /T /Q | Out-Null
-    if ($LASTEXITCODE -ne 0) { Note-Cleanup "icacls /remove on $path failed ($LASTEXITCODE)"; return }
-    $left = & icacls $path /T /Q 2>$null | Select-String -SimpleMatch -Pattern $sid, "\${user}:"
-    if ($left) { Note-Cleanup "ACL entries for $user ($sid) remain under $path" }
+function Remove-RunFolder([string] $path) {
+    for ($i = 0; $i -lt 12 -and (Test-Path -LiteralPath $path); $i++) {
+        Remove-Item -LiteralPath $path -Recurse -Force -ErrorAction SilentlyContinue
+        if (Test-Path -LiteralPath $path) { Start-Sleep -Seconds 5 }
+    }
+    if (Test-Path -LiteralPath $path) { Note-Cleanup "run folder $path remains" }
+}
+function Remove-Profile([string] $sid, [string] $user) {
+    # The profile can stay loaded for a few seconds after the task ends.
+    for ($i = 0; $i -lt 24; $i++) {
+        $prof = Get-CimInstance Win32_UserProfile -Filter "SID = '$sid'"
+        if (-not $prof) { return }
+        if (-not $prof.Loaded) { $prof | Remove-CimInstance -ErrorAction SilentlyContinue }
+        Start-Sleep -Seconds 5
+    }
+    if (Get-CimInstance Win32_UserProfile -Filter "SID = '$sid'") { Note-Cleanup "profile of $user remains" }
 }
 
 function Invoke-AsTempUser([string] $n) {
@@ -173,13 +186,19 @@ function Invoke-AsTempUser([string] $n) {
         -AccountNeverExpires -Description "Nestsweep A1 run $n (temporary)" | Out-Null
     $sid = (New-Object Security.Principal.NTAccount($user)).Translate([Security.Principal.SecurityIdentifier]).Value
     $task = "NestsweepA1Run${n}_$user"
-    $exitFile = Join-Path $OutDir "run$n.exit"
-    $granted = @()
+    $run = Join-Path $env:SystemDrive ("nsA1-run$n-" + [guid]::NewGuid().ToString("N").Substring(0, 8))
+    $runRepo = Join-Path $run "repo"; $runOut = Join-Path $run "out"
+    $exitFile = Join-Path $runOut "run$n.exit"
     try {
         Add-LocalGroupMember -Group "Users" -Member $user -ErrorAction SilentlyContinue
         Set-BatchLogonRight $sid $user $true
-        foreach ($p in $Repo, $OutDir) { Grant-Folder $p $sid; $granted += $p }
-        $cmd = Write-RunScript $n
+        New-Item -ItemType Directory -Path $runRepo, $runOut | Out-Null
+        & robocopy $Repo $runRepo /E /XD .git /NFL /NDL /NJH /NJS /NP | Out-Null
+        if ($LASTEXITCODE -ge 8) { throw "copying the checkout failed (robocopy $LASTEXITCODE)" }
+        $identityText | Set-Content -Path (Join-Path $run "identity.py") -Encoding ASCII
+        $script:identityPy = Join-Path $run "identity.py"
+        Grant-Folder $run $sid
+        $cmd = Write-RunScript $n $runRepo $runOut
         $action = New-ScheduledTaskAction -Execute "cmd.exe" -Argument "/c `"$cmd`""
         $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes $TimeoutMinutes) `
             -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
@@ -202,17 +221,16 @@ function Invoke-AsTempUser([string] $n) {
             throw "run $n didn't finish (task state $((Get-ScheduledTask -TaskName $task).State), last result $($info.LastTaskResult))"
         }
         Write-Host ("run $n exit code: " + (Get-Content $exitFile).Trim())
+        Get-ChildItem $runOut -Filter "run$n*" | Where-Object { $_.Extension -ne ".cmd" } | Copy-Item -Destination $OutDir
     }
     finally {
         Unregister-ScheduledTask -TaskName $task -Confirm:$false -ErrorAction SilentlyContinue
         if (Get-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue) { Note-Cleanup "scheduled task $task remains" }
-        foreach ($p in $granted) { Revoke-Folder $p $sid $user }
+        Remove-RunFolder $run
         try { Set-BatchLogonRight $sid $user $false } catch { Note-Cleanup "batch-logon right: $_" }
         Remove-LocalUser -Name $user -ErrorAction SilentlyContinue
         if (Get-LocalUser -Name $user -ErrorAction SilentlyContinue) { Note-Cleanup "temporary user $user remains" }
-        $prof = Get-CimInstance Win32_UserProfile | Where-Object { $_.SID -eq $sid }
-        if ($prof) { $prof | Remove-CimInstance -ErrorAction SilentlyContinue }
-        if (Get-CimInstance Win32_UserProfile | Where-Object { $_.SID -eq $sid }) { Note-Cleanup "profile of $user remains" }
+        Remove-Profile $sid $user
     }
 }
 
@@ -232,5 +250,6 @@ finally {
 if ($script:CleanupErrors) {
     throw "A1 ran, but cleanup isn't verified: $($script:CleanupErrors -join '; ')"
 }
-Write-Host "Cleanup verified (Developer Mode, user, profile, task, batch-logon right, ACLs)."
+Write-Host "Cleanup verified (Developer Mode, users, profiles, tasks, batch-logon right, run folders)."
 Write-Host "Evidence in $OutDir. Grade with: python acceptance\a1_grade.py --dir $OutDir"
+exit 0
