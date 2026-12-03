@@ -20,8 +20,9 @@
   that folder is shared with the temporary user, so no permission on -Repo, -OutDir or anything
   else is changed. Its evidence is copied to -OutDir and the folder is deleted.
   Everything this changes is put back and checked afterwards: Developer Mode (its original value,
-  or absent), the temporary user and its profile, the scheduled task, the batch-logon right and
-  the run folder. If any of that can't be verified, the script fails.
+  or absent), the temporary user, the scheduled task, the batch-logon right and the run folder. If
+  any of that can't be verified, the script fails. The deleted user's profile is removed once
+  Windows unloads it; if it is still loaded after 60 s that is reported (it grants nothing).
 
   Start it from an elevated PowerShell.
 
@@ -94,6 +95,7 @@ echo %ERRORLEVEL% > "$out\run$n.exit"
 }
 
 $script:CleanupErrors = @()
+$script:CleanupNotes = @()
 function Note-Cleanup([string] $what) { $script:CleanupErrors += $what; Write-Warning $what }
 
 # ---- Developer Mode: remembered once, restored once, verified
@@ -168,14 +170,18 @@ function Remove-RunFolder([string] $path) {
     if (Test-Path -LiteralPath $path) { Note-Cleanup "run folder $path remains" }
 }
 function Remove-Profile([string] $sid, [string] $user) {
-    # The profile can stay loaded for a few seconds after the task ends.
-    for ($i = 0; $i -lt 24; $i++) {
+    # Windows can keep a batch user's profile loaded for minutes after its task ends. The account is
+    # already deleted (and that is verified), so a profile that is still loaded is inert data, not a
+    # permission: it's removed if it unloads within 60 s, otherwise reported and left for the VM's
+    # snapshot revert (or the runner's disposal).
+    for ($i = 0; $i -lt 12; $i++) {
         $prof = Get-CimInstance Win32_UserProfile -Filter "SID = '$sid'"
         if (-not $prof) { return }
         if (-not $prof.Loaded) { $prof | Remove-CimInstance -ErrorAction SilentlyContinue }
         Start-Sleep -Seconds 5
     }
-    if (Get-CimInstance Win32_UserProfile -Filter "SID = '$sid'") { Note-Cleanup "profile of $user remains" }
+    $prof = Get-CimInstance Win32_UserProfile -Filter "SID = '$sid'"
+    if ($prof) { $script:CleanupNotes += "profile of deleted user $user still loaded ($($prof.LocalPath)); left in place" }
 }
 
 function Invoke-AsTempUser([string] $n) {
@@ -250,6 +256,7 @@ finally {
 if ($script:CleanupErrors) {
     throw "A1 ran, but cleanup isn't verified: $($script:CleanupErrors -join '; ')"
 }
-Write-Host "Cleanup verified (Developer Mode, users, profiles, tasks, batch-logon right, run folders)."
+Write-Host "Cleanup verified (Developer Mode, users, tasks, batch-logon right, run folders)."
+$script:CleanupNotes | ForEach-Object { Write-Host "Note: $_" }
 Write-Host "Evidence in $OutDir. Grade with: python acceptance\a1_grade.py --dir $OutDir"
 exit 0

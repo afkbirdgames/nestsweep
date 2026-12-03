@@ -53,7 +53,7 @@ def main(argv=None) -> int:
     ap.add_argument("--key-id", required=True)
     a = ap.parse_args(argv)
     arch = CArchiveReader(a.exe)
-    data = {k.replace("\\", "/"): k for k, v in arch.toc.items() if v[-1] == "x"}
+    data = {k.replace("\\", "/"): k for k in arch.toc}          # every entry, by name (typecodes vary by platform)
     pyz = arch.open_embedded_archive(next(k for k, v in arch.toc.items() if v[-1] == "z"))
     updater = consts(pyz.extract("nestsweep.updater"))
     main_c = consts(pyz.extract("nestsweep.__main__"))
@@ -61,7 +61,7 @@ def main(argv=None) -> int:
     # Positive control: the bundle's data files are where this looks (else "absent" would mean nothing).
     licence = "nestsweep/LICENSE"
     if licence not in data:
-        print(f"FAIL  can't find {licence} among the bundle's data files: {sorted(data)[:20]}")
+        print(f"FAIL  can't find {licence} in the bundle: {sorted((k, v[-1]) for k, v in arch.toc.items())[:40]}")
         return 1
     rules = arch.extract(data["nestsweep/rules.ini"]) if "nestsweep/rules.ini" in data else None
     source_rules = Path(a.source, "nestsweep/rules.ini").read_bytes()
@@ -69,7 +69,7 @@ def main(argv=None) -> int:
     e2 = ready is not None and 10 ** 9 in ready.co_consts and "sleep" in ready.co_names
 
     checks = [
-        (True, f"positive control: {licence} found among {len(data)} bundled data files"),
+        (True, f"positive control: {licence} found among {len(data)} bundle entries"),
         (FEED in updater, f"updater.REPO is {FEED}"),
         ("afkbirdgames/nestsweep" not in updater, "no production repository in the updater"),
         (a.key_id in updater, f"updater trusts the test key {a.key_id}"),
