@@ -9,42 +9,44 @@ as much automated as is reasonable and **no pass criterion loosened**.
   the tooling.
 - Nothing here tags, merges, publishes or generates the production key.
 
-## 0. Status and the one decision needed first
+## 0. Status and decisions (2026-12-03)
 
-**A1 has run on GitHub Actions** (workflow `acceptance.yml`, Windows Server 2022 and 2025, complete
-hash-pinned lockfile, `GITHUB_ACTIONS=1`, both runs as a temporary standard user):
+**Candidate:** `049d745a836683aa43a644962765544facabd9d1`, adopted by the maintainer. It is
+`10aa122` plus a one-line correction to a stale assertion in `tests/test_scans.py`; no product code
+changes. Branch `v1.0.5-a1-testfix`. A separate comparison confirmed that this one line is the only
+difference. `v1.0.5-safety` stays at `10aa122` as the audited history.
 
-| Commit | Result |
-|---|---|
-| `10aa122` (audited) | **FAIL**: 289 ok, 1 allowed skip, **1 failure**, identical on both images and in both runs: `ScanSmokeTest.test_read_only_endpoints` |
-| `049d745` = `10aa122` + a one-line test fix | **PASS**: 290 ok, 1 allowed skip, on both images and in both runs |
+Why: the first full Windows run of A1 found that `ScanSmokeTest` still expected a plain list from
+`qu_list`, which returns `{"items", "damaged"}` since round 6. The UI was already correct.
 
-**The failure is a stale test, not a product defect.**
-- Since round 6, the `qu_list` endpoint returns `{"items", "damaged"}`, and the app's UI reads it
-  that way. This smoke test still expects a plain list.
-- It never ran in review: it only runs on a real Windows host (it's one of the 11 Linux-only
-  failures), and Codex excluded it as a host-wide scan.
-- The fix is a one-line change to `tests/test_scans.py`, on branch `v1.0.5-a1-testfix` (`049d745`).
-  It changes no product code.
+**CI results for `049d745`:**
 
-**Decision (yours):** adopt `049d745` as the new candidate, which is test-only (with Codex's quick
-confirmation if you want it), or keep `10aa122`. A1 can't pass on `10aa122`, and loosening A1 to
-accept a known failure would weaken the gate.
+| Check | Windows Server 2022 | Windows Server 2025 |
+|---|---|---|
+| A1, both runs | PASS (290 ok, 1 allowed skip) | PASS (290 ok, 1 allowed skip) |
+| Candidate build (lint, notices, PyInstaller, release gate) | PASS (only the production key is reported missing, as expected) | (windows-latest) |
+| F3 probe: the helper holds the lock, checked by the candidate's own `acquire_instance_lock()` | PASS | |
 
-Also found: **A1 run 2 can't pass "elevated".**
-- About 12 tests of features that correctly refuse administrators (in-app update, quarantine-area
-  listing) assume a non-elevated user, so an elevated run fails them.
-- A1 already permits "elevated **or Developer Mode**". The tooling uses Developer Mode with a
-  standard user, so nothing is weakened.
-- Suggested later wording fix for A1: "run 2: standard user with Developer Mode on".
+**Approved interpretations** (section 9): all four. Codex is to confirm that results carry forward
+to the release candidate after the production key is added.
+
+**A1 run 2** uses a standard user with Developer Mode on, an option A1 itself permits. About 12
+tests of features that correctly refuse administrators fail when the suite runs elevated, because
+they assume a non-elevated user.
+
+**Codex review requested (lightweight):** the test-only commit and the acceptance tooling. This is
+not a new product audit; the prompt is in section 11.
+
+**Lab:** VirtualBox instead of VMware. VMware's download needs a Broadcom account and screening;
+VirtualBox needs no account and installs Windows 11 unattended. See [LAB-SETUP.md](LAB-SETUP.md).
 
 ## 1. Who does what
 
 | Where | What | How much is automated |
 |---|---|---|
 | **GitHub Actions** (`release-acceptance` branch) | A1 on Windows Server 2022/2025; the candidate build (lint, licence notices, PyInstaller, release gate); the pre-key exe artifact for sections H and I | Fully. Push the branch to re-run |
-| **Windows 10 VM + Windows 11 VM** on your PC (VMware) | A1 again on client Windows (run 1 genuinely without link privilege); everything in B–I that needs a real desktop, packaged exe, updates, resets and quarantine | Setup, A1, state snapshots, grading, hard resets and snapshots are scripted. Clicking in Nestsweep's UI and the x64dbg breakpoints are manual |
-| **You** | Repo settings; the VMware and ISO downloads; creating the test-feed repo; clicking through the UI rows; following RECOVERY.md in G2; later the production key, signing and publishing | Checklists and helper scripts reduce it to clicks and copy-paste |
+| **Windows 11 VM, then Windows 10 VM**, on your PC (VirtualBox) | A1 again on client Windows (run 1 genuinely without link privilege); everything in B–I that needs a real desktop, packaged exe, updates, resets and quarantine | Setup, A1, state snapshots, grading, hard resets and snapshots are scripted. Clicking in Nestsweep's UI and the x64dbg breakpoints are manual |
+| **You** | Repo settings; the VirtualBox and ISO downloads; running the feed script; clicking through the UI rows; following RECOVERY.md in G2; later the production key, signing and publishing | Checklists and helper scripts reduce it to clicks and copy-paste |
 | **Codex** | Confirm the test-only fix if you adopt it; review the evidence bundle before publishing; re-verify the RC diff (the key line) | — |
 
 ## 2. Every checklist row
@@ -66,12 +68,13 @@ Legend:
 | B3 | VM-M | **after** | Production candidate pointed at the test feed must ignore test-key releases |
 | B4 | VM-M | before | Test build; tampered manifest / third key / tampered exe |
 | C1 | You | **after** | Draft, attestation, embedded key, three hashes agree |
-| C2, C3 | VM-M | before | Rebuilt v1.0.4 (PyInstaller 6.11.1 / Python 3.11.9, the versions in v1.0.4's own CI log) updating to a candidate test build |
+| C2, C3 | VM-M | before | Rebuilt v1.0.4 (PyInstaller 6.11.1 / Python 3.11.9, the versions in v1.0.4's own CI log) updating to a candidate test build. For C3 the feed must first offer a verified newer build |
 | C4 | You | before (G2) / at publish (README link live) | |
 | D1–D4 | VM-M (click) + VM-S (grade) | before | Test key, test feed, 1.0.6 |
 | E1–E5 | VM-M + VM-S | before | Broken 1.0.6 builds from `make_test_build.py`; snapshot restored between rows; E4 evidence by ProcMon command line |
-| F1–F4 | VM-S mostly | before | ProcMon log for F1; F2/F3 hold a handle or mutex from PowerShell; F4 needs 1.0.7 on the feed |
-| G1, G3, G4, G9 | VM-S | before | Hard reset via `vmrun stop hard`, timed by a guest watcher |
+| F1–F4 | VM-S mostly | before | ProcMon log for F1. F2 holds the exe open without delete sharing. **F3 uses `Hold-InstanceMutex.ps1`**, which opens *and owns* `Local\Nestsweep.SingleInstance` and writes evidence (`HANDLE_OPEN=1 OWNED=1`). It must run in the tester's own session. CI proves that, while it holds the mutex, the candidate's real `acquire_instance_lock()` is refused. F4 needs 1.0.7 on the feed |
+| G1, G3, G4 | VM-S | before | Hard reset (`VBoxManage controlvm poweroff`), timed by a guest watcher |
+| G9 | VM-S | before | **Not a reset.** `Stop-Watcher.ps1` stops only the old bootloader and its Python child, by PID from the process tree; the new copy keeps running. Grade straight after (`--pending --old-sha <1.0.5>`), then again after closing and reopening Nestsweep (`--no-pending --no-old`) |
 | G2, G5, G6, G7, G10 | VM-M (x64dbg) | before | Breakpoint, then a scripted hard reset. G2 is a person following RECOVERY.md from the broken shortcut |
 | G8 | VM-M | before | E1 build + killed watcher + RECOVERY.md row 2 |
 | H1–H8 | VM-M + VM-S | before | `New-LeftoverFixture.ps1` gives a dummy program with leftovers; damage and handle steps scripted; ACL compared by `state.py same` |
@@ -93,42 +96,39 @@ README fingerprint. The checklist's own rule is to redo only what the new commit
 
 ## 3. Tools and dependencies
 
+Exact links and steps are in [LAB-SETUP.md](LAB-SETUP.md).
+
 **On your PC (host)**. It runs no test builds and no destructive steps.
-- **VMware Workstation Pro** (free; download from the Broadcom support portal with a free account).
-  Your PC runs Windows Home, which has no Hyper-V; VMware works on Home, and its `vmrun` command
-  does snapshots, true power-off, running commands in the guest and file copies.
-- **Windows 11 and Windows 10 ISOs** from Microsoft's software-download pages. Windows 10 is out
-  of support but its ISO is still offered. If it stops being offered, ask before using any other
-  source.
-- **Git and the GitHub CLI** (`winget install Git.Git GitHub.cli`), for the test-feed repository.
-- **Python 3.11.9**, plus `cryptography==51.0.0` and `pefile==2023.2.7`, for signing *test*
-  releases with the *test* key.
-- Disk: about 150 GB free for two VMs and their snapshots. RAM: 8 GB per VM fits your 32 GB, so
-  one VM at a time is comfortable and two is possible.
+- **VirtualBox 7.2** (with the Visual C++ runtime, if it asks).
+- **The Windows 11 ISO**, and later the Windows 10 ISO, from Microsoft.
+- **Git, the GitHub CLI and Python 3.11.9** (with `cryptography` and `pefile`), for grading and
+  for the test feed.
+- About 120 GB free per VM.
 
-**Inside each VM**, run `acceptance/guest/Install-GuestTools.ps1`. It installs:
-- Python 3.11.9 for all users, Git and the GitHub CLI;
-- Process Monitor and Process Explorer;
-- x64dbg;
-- the candidate checkout, with the lockfiles installed.
+**Inside each VM** everything is installed automatically by `New-NsLabVM.ps1` and
+`Install-GuestTools.ps1`, directly from the publishers:
+- Python 3.11.9, Process Monitor, Process Explorer and x64dbg;
+- the candidate and the tooling, each as a commit-pinned zip;
+- the pinned packages.
 
-You install **VMware Tools** from the VMware menu (Install VMware Tools). Also enable the VM's
-built-in Administrator account (a password used nowhere else) for scripted elevated steps, and
-create a standard account, `tester`, for the UI rows.
+Two VM-only accounts are created: `Administrator` for scripted elevated steps, and the standard
+user `tester` for using Nestsweep.
 
 ## 4. Keeping your PC safe
 
 - **Nothing under test runs on the host.**
   - Test builds, uninstall leftovers, quarantine and hard resets all happen inside VMs.
-  - The host module refuses any VM not inside a folder named `NestsweepLab`.
-  - It only calls `vmrun` on that VM; it never runs Nestsweep or touches host files.
-- **Hard reset = VMware power-off** (`vmrun stop hard`), never your real power button. Only the
-  VM's virtual disk sees the cut.
+  - The host module refuses any VM that isn't named `NsLab-*` and stored under a folder named
+    `NestsweepLab`.
+  - It never runs Nestsweep or touches host files.
+- **Hard reset = VirtualBox power-off** (`VBoxManage controlvm poweroff`), never your real power
+  button. Only the VM's virtual disk sees the cut.
 - **Snapshot before every destructive row** (`Save-NsLabSnapshot`), and revert after it, so every
   row starts clean.
-- **VM isolation settings:**
+- **VM isolation settings** (set by the script):
   - no shared folders;
-  - copy/paste and drag-and-drop off, except while installing;
+  - drag-and-drop off;
+  - clipboard from your PC into the VM only;
   - network NAT (the feed needs GitHub);
   - no personal accounts or sign-ins inside the VMs.
 - **Keys:**
@@ -137,43 +137,44 @@ create a standard account, `tester`, for the UI rows.
   - `sign_test_release.py` refuses the production key folder and the production repository.
   - `make_test_build.py` refuses to point a build at production.
   - The production key never enters a VM, and isn't created until section 2's post-key rows.
-- **Test feed:** a separate **public** repository (for example
-  `afkbirdgames/nestsweep-update-test`). GitHub doesn't allow forking into the same organization,
-  so push a copy of the history there.
-  - Turn Actions on in it, and leave release immutability off.
-  - Never let a test build point at `afkbirdgames/nestsweep`.
+- **Test feed:** the separate **public** repository `afkbirdgames/nestsweep-update-test`, created
+  by `Initialize-TestFeed.ps1`. GitHub doesn't allow forking into the same organization, so the
+  script pushes a copy of the history.
+  - **It's labelled as a testing artifact wherever someone could land:**
+    - the repository description ("TEST FEED ONLY … Do not download or use");
+    - a README caution banner and a TESTING-ONLY.md (documentation only, nothing in the exe);
+    - the topics `testing` and `not-for-production`;
+    - its homepage points at the real repository.
+  - **Every release is labelled too:** titled "TEST ONLY vX (variant): not for use", with the same
+    warning in the release notes and in the signed manifest notes, so the test VM's update prompt
+    says it too.
+  - Immutability stays off there, so broken builds can be withdrawn. Test builds can never point
+    at `afkbirdgames/nestsweep`.
 
 ## 5. Lab setup, once
 
-1. **You (on GitHub):** apply A4's repository settings. Create the public test-feed repository and
-   push the candidate history to it (`git push <feed> 049d745:refs/heads/main`, or `10aa122`,
-   whichever you adopt).
-2. **You (on the host):** install VMware Workstation Pro and download both ISOs. Create
-   `D:\NestsweepLab\Win11` and `D:\NestsweepLab\Win10` (any drive with space) and install Windows
-   into each (8 GB RAM, 2–4 vCPUs, 80 GB disk, NAT). Then install VMware Tools, enable the built-in
-   Administrator, and create the standard user `tester`.
-3. **In each VM (elevated):** run `Install-GuestTools.ps1`. Then take snapshot `base`.
-4. **On the host:** `Import-Module .\acceptance\host\NestsweepLab.psm1`; run `Set-NsLab` for that
-   VM; then `Invoke-NsLabA1 -HostOutDir .\evidence\win11\A1` and grade with `a1_grade.py`.
-5. **Test key (host):**
-   `python tools\release_sign.py keygen --dir D:\NestsweepLab\testkey` (a test passphrase). Save
-   the printed line to `D:\NestsweepLab\testkey\public-keys.txt`.
+Follow [LAB-SETUP.md](LAB-SETUP.md): install VirtualBox, download the ISO, add the host tools, then
+one command (`New-NsLabVM.ps1`) builds and prepares the Windows 11 VM and saves snapshot `base`.
+After that:
+- `Invoke-NsLabA1` runs A1 inside the VM and grades it;
+- `Initialize-TestFeed.ps1` creates the labelled feed;
+- the test key is generated into `D:\NestsweepLab\testkey`.
 
 ## 6. Test builds (sections B4, C, D, E, F, G)
 
-For each build, in a clean checkout of the feed repository:
+Each build is one command: `Publish-TestRelease.ps1 -Version 1.0.6 -Variant E2 ...` (see
+LAB-SETUP.md step 6). Under the hood it:
 
-```
-python acceptance\feed\make_test_build.py --checkout C:\feed --feed afkbirdgames/nestsweep-update-test `
-    --test-keys-file D:\NestsweepLab\testkey\public-keys.txt --version 1.0.6 --variant E2 --diff-out evidence\E2.diff
-git -C C:\feed commit -am "test build 1.0.6 E2"; git -C C:\feed tag v1.0.6; git -C C:\feed push origin HEAD v1.0.6
-```
+- applies `make_test_build.py` and saves the exact diff as evidence;
+- tags and pushes, so the feed's own `build.yml` builds, attests and drafts the release;
+- signs it with the test key (`sign_test_release.py`);
+- publishes it with the TEST ONLY title and notes.
 
-- The feed's own `build.yml` builds, attests and drafts the release.
-- Download the exe from the draft. Then sign:
-  `python acceptance\feed\sign_test_release.py --checkout C:\feed --feed afkbirdgames/nestsweep-update-test --key D:\NestsweepLab\testkey\nestsweep-release.key.pem -- --exe Nestsweep.exe --version 1.0.6 --notes-file notes.txt --expect-sha256 <run summary> --commit <tag commit>`.
-- Upload `Nestsweep.release.json` and publish the release in the feed.
-- **To serve the next broken 1.0.6,** delete that release and its tag in the feed, then repeat.
+`-Withdraw v1.0.6` removes a release so the next broken 1.0.6 can be served.
+
+For C2's client, push the `v1.0.4` source with only `REPO` changed
+(`make_test_build.py --legacy-104`) under a `legacy-v1.0.4` branch and tag. The feed's build makes
+its exe. Keep that draft **unpublished**, labelled, and use its exe as the installed client.
 
 Builds needed:
 - `1.0.5` good: the installed client.
@@ -202,7 +203,7 @@ The `state.py check` flags for each kind of row:
 - **H4 / H7:** `python acceptance\state.py same before.json after.json --part machine_acl` (and
   `--part quarantine_machine` where nothing may change)
 
-**Timing resets without a debugger** (G1, G3, G4, G9): run a small watcher in the guest
+**Timing resets without a debugger** (G1, G3, G4; G9 is a process kill, not a reset): run a small watcher in the guest
 (`Invoke-NsLabPowerShell -NoWait`). It waits for the triggering file:
 - `.nestsweep-update-*.exe` for G1;
 - the new process, for G3;
@@ -218,20 +219,21 @@ exactly as written**, ideally not you. Note any step they couldn't follow.
 
 ## 8. Order and rough effort
 
-1. **Decide the test fix (section 0) and apply A4.** 15 min.
-2. **Lab setup** (section 5) for one VM, then the second. About half a day, mostly installs.
-3. **A1 in both VMs.** 30 min, unattended.
-4. **H and I on the pre-key exe** from the CI artifact. About half a day per OS, mostly UI.
-5. **Test key, feed and test builds**, then B4, C2, C3, D, E and F. About a day.
-6. **G** (resets and recovery, including G2 with another person). About half a day.
+1. **Codex lightweight review** of `049d745` and the tooling (section 11), in parallel with step 2.
+2. **Windows 11 lab** (LAB-SETUP.md steps 1–5): about 30 minutes of your time, plus 1–2 hours of
+   installing, then A1 in the VM.
+3. **H and I on Windows 11**, using the candidate exe from CI. About half a day, mostly UI.
+4. **Feed and test key** (LAB-SETUP step 6), then B4, C2, C3, D, E and F. About a day.
+5. **G** (resets, G9's watcher kill, and G2 with a person following RECOVERY.md). About half a day.
+6. **Windows 10 lab** (`New-NsLabVM.ps1 -OS Win10`), then repeat 2–5 there.
 7. **Evidence bundle to Codex.**
 8. **Post-key, in this order:**
    - you generate the key (B1);
-   - the key commit becomes the RC (B2);
+   - the key commit on top of `049d745` becomes the RC (B2);
    - A1 and A2 run on the RC automatically;
    - then B3, C1, J, publish, and K immediately afterwards.
 
-## 9. Interpretations that need your OK (none weakens a criterion)
+## 9. Interpretations (all four approved 2026-12-03; item 2 also needs Codex's confirmation)
 
 1. **The test fix** (section 0), or another resolution of the stale assertion.
 2. **Carry-over** of D–I from the accepted code to the RC (section 2). Ask Codex to confirm.
@@ -255,3 +257,29 @@ Keep everything under `evidence\<os>\<row>` on the host:
 - the CI run links.
 
 Zip the folder for Codex's final review.
+
+## 11. Codex: lightweight review prompt
+
+```
+Lightweight review only (not a new product audit). Please check two things in
+afkbirdgames/nestsweep:
+
+1. Commit 049d745a836683aa43a644962765544facabd9d1 against 10aa1227bed97e3b98e841cfb0270de9b1410b8e:
+   confirm the only change is tests/test_scans.py (qu_list's result is {"items", "damaged"}) and
+   that it doesn't weaken the smoke test.
+2. The acceptance tooling on branch release-acceptance (acceptance/, .github/workflows/acceptance.yml,
+   docs/ACCEPTANCE-PLAN.md, docs/LAB-SETUP.md). In particular:
+   - a1_grade.py applies A1 exactly as RELEASE-CHECKLIST.md states (no loosened rule);
+   - Invoke-A1.ps1 really runs both runs as a non-admin user, with Developer Mode only for run 2,
+     and restores what it changes;
+   - Hold-InstanceMutex.ps1 holds the lock in the sense Nestsweep checks (CI's f3-mutex-probe uses
+     the candidate's own acquire_instance_lock);
+   - Stop-Watcher.ps1 stops only the old copy;
+   - state.py is read-only;
+   - make_test_build.py / sign_test_release.py / Publish-TestRelease.ps1 can't touch the production
+     repository or key, and label every test release;
+   - the lab scripts can't act outside NsLab-* VMs.
+3. Confirm whether results for D-I from 049d745 can carry forward to a release candidate that adds
+   only the PUBLIC_KEYS line and the README fingerprint (ACCEPTANCE-PLAN section 2).
+Report blockers only; style suggestions aren't needed.
+```
