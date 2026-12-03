@@ -16,12 +16,20 @@ env:
 
 jobs:
   a1:
-    name: A1 (${{ matrix.os }})
+    name: A1 ${{ matrix.label }} (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
         os: [windows-2022, windows-2025]
+        label: [audited, proposed-testfix]
+        include:
+          - label: audited
+            sha: 10aa1227bed97e3b98e841cfb0270de9b1410b8e
+          - label: proposed-testfix          # audited + the one-line stale-test fix, for your decision
+            sha: 049d745a836683aa43a644962765544facabd9d1
     runs-on: ${{ matrix.os }}
+    env:
+      CANDIDATE_SHA: ${{ matrix.sha }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -73,7 +81,7 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
-          name: a1-${{ matrix.os }}
+          name: a1-${{ matrix.label }}-${{ matrix.os }}
           path: out/
 
   build:
